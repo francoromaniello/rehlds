@@ -3776,6 +3776,10 @@ void SV_SeqAdopt(void)
 		chan->incoming_reliable_sequence = incomingReliable;
 		chan->reliable_sequence = reliable;
 		chan->incoming_reliable_acknowledged = reliable;
+		// Remember that this slot is a forwarded-in player whose real origin is the sender, so a redirect
+		// requested here (operator or /server) is routed back to that origin instead of opening a second
+		// forward connection.
+		SV_Redirect_MarkAdopted(cl, &net_from);
 		Con_Printf("seqadopt: slot %d adopted in=%d out=%d ir=%d rs=%d\n",
 			i, incomingSequence, outgoingSequence, incomingReliable, reliable);
 		return;
@@ -6418,6 +6422,11 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #endif // REHLDS_FIXES
 	for (i = 0, cl = g_psvs.clients; i < g_psvs.maxclients; cl++, i++)
 	{
+		// Do not send a forwarded player this origin's own signon/reconnect: it plays on the destination,
+		// and the origin is only its packet forwarder. Its netchan and forward state are preserved.
+		if (SV_Redirect_IsForwarding(cl))
+			continue;
+
 		if (!cl->fakeclient && (cl->active || cl->connected))
 		{
 			Netchan_Clear(&cl->netchan);
@@ -7942,6 +7951,11 @@ void SV_InactivateClients(void)
 	for (i = 0, cl = g_psvs.clients; i < g_psvs.maxclients; i++, cl++)
 	{
 		if (!cl->active && !cl->connected && !cl->spawned)
+			continue;
+
+		// A forwarded player is not a gameplay client of this (origin) server: it plays on the destination.
+		// Leave its slot and forward state untouched so the origin's changelevel is invisible to it.
+		if (SV_Redirect_IsForwarding(cl))
 			continue;
 
 		if (cl->fakeclient)

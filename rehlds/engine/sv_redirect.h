@@ -22,55 +22,61 @@
 
 // Seamless connected-player redirect, folded entirely into ReHLDS (no external relay).
 //
-// An operator on the ORIGIN server runs "sv_redirect <#userid|name|all> <ip:port>" and a connected native
-// client is moved to the DESTINATION server with no visible reconnect prompt, under cl_filterstuffcmd 1,
-// with nothing installed client-side. Both ends must run this fork: the destination adopts the client's
-// netchan sequence space through the "seqadopt" connectionless command (see SV_SeqAdopt in sv_main.cpp).
+// An operator runs "sv_redirect <#userid|name|all> <ip:port>", or a player types "/server" in chat, and a
+// connected native client is moved to another server with no visible reconnect prompt, under
+// cl_filterstuffcmd 1, with nothing installed client-side. Both ends must run this fork: the destination
+// adopts the client's netchan sequence space via the "seqadopt" connectionless command (see SV_SeqAdopt in
+// sv_main.cpp).
 //
-// The origin keeps the client's UDP connection and FORWARDS the redirected player's datagrams to and from
-// the destination, so the client only ever talks to the origin's address. The destination may be on the
-// same host or on another machine; the forward target is an arbitrary ip:port. The only out-of-scope case
-// is a destination running an unmodified HLDS/engine (it cannot seqadopt).
+// One connection per player: the player's REAL ORIGIN (the server where the client's UDP socket terminates)
+// owns exactly one forward socket for them, and every hop re-points that single forward to the new
+// destination (A->B then ->C becomes A->C, never a chain and never a second connection). A redirect asked
+// for on a server that is only a destination for the player is routed back to the real origin, which does
+// the re-point.
 //
-// Everything here is inert unless sv_redirect_enable is 1. With it 0 the engine behaves byte-identically to
-// stock: no whitelist is loaded, no packet is intercepted, no socket is opened.
+// The forward state lives in a parallel array, not in client_t, specifically so it survives the origin's
+// own map changes (which reset client_t): an origin changelevel is invisible to a forwarded player.
+//
+// Everything here is inert unless sv_redirect_enable is 1; with it 0 the engine behaves byte-identically to
+// stock.
 
 extern cvar_t sv_redirect_enable;
 extern cvar_t sv_redirect_whitelist;
 extern cvar_t sv_redirect_timeout;
 
 const int REDIRECT_IP_OCTETS = 4;
+const int REDIRECT_NAME_MAX = 48;
 
-// A parsed whitelist entry. Each octet is either a literal 0-255 or a wildcard that matches any value; an
-// entry with no explicit port matches the destination on every port. "0.0.0.0" (and "*.*.*.*") parse to an
-// all-wildcard address, i.e. any IP. See SV_Redirect_ParseWhitelistLine.
+// A parsed whitelist line. Every entry is a validation rule (may contain "*" octet wildcards; "0.0.0.0" and
+// "*.*.*.*" mean any IP; an entry with no port matches every port). An entry additionally appears in the
+// player-facing "/server" menu only when it is CONCRETE (all four octets literal AND an explicit port) and
+// carries a friendly name -- a wildcard/port-less rule is validation-only and never a menu option.
 struct redirect_whitelist_entry_t
 {
 	bool octetWildcard[REDIRECT_IP_OCTETS];
 	unsigned char octet[REDIRECT_IP_OCTETS];
 	bool anyPort;
 	unsigned short port; // host byte order, meaningful only when anyPort is false
+	bool concrete;       // all octets literal AND !anyPort -> usable as a concrete destination
+	bool hasName;
+	char name[REDIRECT_NAME_MAX];
 };
 
 // Pure helpers, free of engine state, so the unit tests can exercise them directly.
-//
-// SV_Redirect_ParseWhitelistLine returns false for a blank line, a comment ("//" or "#") or a malformed
-// entry; it returns true and fills out for a valid entry.
 bool SV_Redirect_ParseWhitelistLine(const char *line, redirect_whitelist_entry_t *out);
-
-// Does the destination address match this single entry? adr must be an NA_IP address; its port is in network
-// byte order (as netadr_t stores it).
 bool SV_Redirect_EntryMatch(const redirect_whitelist_entry_t *entry, const netadr_t *adr);
-
-// Does the destination match any entry in the list?
 bool SV_Redirect_ListMatch(const redirect_whitelist_entry_t *entries, int count, const netadr_t *adr);
+// True when the entry is a usable "/server" menu option (concrete address + friendly name).
+bool SV_Redirect_EntryIsMenuOption(const redirect_whitelist_entry_t *entry);
 
 // Engine integration points, all no-ops unless the feature is enabled.
 void SV_Redirect_RegisterCvars(void);               // from SV_Init, with the other cvars
-void SV_Redirect_RegisterCommands(void);            // from SV_InitOperatorCommands-era registration
+void SV_Redirect_RegisterCommands(void);            // from the server command registration block
 void SV_Redirect_LoadWhitelist(void);               // from SV_ActivateServer (once per map) and the reload command
 void SV_Redirect_CaptureConnect(client_t *cl);      // from SV_ConnectClient, to store the client's connect packet
+void SV_Redirect_MarkAdopted(client_t *cl, const netadr_t *originControl); // from SV_SeqAdopt, on the destination
 void SV_Redirect_RunFrame(void);                    // from SV_Frame, after SV_ReadPackets
 bool SV_Redirect_FilterClientPacket(client_t *cl);  // from SV_ReadPackets; true when the packet was forwarded
-bool SV_Redirect_IsForwarding(const client_t *cl);  // from SV_SendClientMessages, to suppress the origin's own send
+bool SV_Redirect_IsForwarding(const client_t *cl);  // true only on the player's real origin while it forwards them
+bool SV_Redirect_SayCommand(client_t *cl, const char *cmd); // from SV_ParseStringCommand; true when "/server" handled
 void SV_Redirect_ClientCleanup(const client_t *cl); // from SV_DropClient, to release the client's forward state

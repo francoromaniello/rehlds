@@ -103,6 +103,30 @@ TEST(WhitelistMalformedRejected, Redirect, 1000)
 	CHECK("non-numeric port rejected", !SV_Redirect_ParseWhitelistLine("1.2.3.4:abc", &entry));
 }
 
+TEST(WhitelistNamedMenuEntries, Redirect, 1000)
+{
+	redirect_whitelist_entry_t entry;
+
+	// A concrete address with a friendly name is both a validation rule and a /server menu option.
+	CHECK("named concrete parses", SV_Redirect_ParseWhitelistLine("127.0.0.1:27016  Dust2 Arena", &entry));
+	CHECK("name captured", !Q_strcmp(entry.name, "Dust2 Arena"));
+	CHECK("named concrete is a menu option", SV_Redirect_EntryIsMenuOption(&entry));
+	netadr_t m = MakeAdr(127, 0, 0, 1, 27016);
+	CHECK("named concrete still matches as a rule", SV_Redirect_EntryMatch(&entry, &m));
+
+	// A wildcard rule is validation-only even if it carries a name: never a menu option.
+	CHECK("named wildcard parses", SV_Redirect_ParseWhitelistLine("192.168.1.*  My LAN", &entry));
+	CHECK("named wildcard is NOT a menu option", !SV_Redirect_EntryIsMenuOption(&entry));
+
+	// A concrete address with no name is a rule but not a menu option.
+	CHECK("unnamed concrete parses", SV_Redirect_ParseWhitelistLine("203.0.113.5:27015", &entry));
+	CHECK("unnamed concrete is NOT a menu option", !SV_Redirect_EntryIsMenuOption(&entry));
+
+	// A named address with no explicit port is not concrete (all ports), so not a menu option.
+	CHECK("named port-less parses", SV_Redirect_ParseWhitelistLine("10.0.0.5  Any Port Box", &entry));
+	CHECK("named port-less is NOT a menu option", !SV_Redirect_EntryIsMenuOption(&entry));
+}
+
 TEST(WhitelistListMatch, Redirect, 1000)
 {
 	const char *lines[] = {
