@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "sv_redirect.h"
 
 double realtime;
 double rolling_fps;
@@ -455,6 +456,9 @@ void SV_DropClient_internal(client_t *cl, qboolean crash, const char *string)
 	int i;
 	unsigned char final[512];
 	float connection_time;
+
+	// Release any redirect forward state (sockets, tracker) tied to this slot. No-op unless the feature is on.
+	SV_Redirect_ClientCleanup(cl);
 
 	i = 0;
 

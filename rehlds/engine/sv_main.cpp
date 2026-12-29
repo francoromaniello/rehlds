@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "sv_redirect.h"
 
 typedef struct full_packet_entities_s
 {
@@ -2572,6 +2573,10 @@ void EXT_FUNC SV_ConnectClient_internal(void)
 	host_client->pGameClient->SetReconnectDeadline(0.0);
 #endif // REHLDS_FIXES
 
+	// Capture the raw connect datagram (still intact in net_message) so the redirect forwarder can replay
+	// it to a destination on the client's behalf. No-op unless sv_redirect_enable is 1.
+	SV_Redirect_CaptureConnect(host_client);
+
 	bIsSecure = Steam_GSBSecure();
 	Netchan_OutOfBandPrint(NS_SERVER, adr, "%c %i \"%s\" %i %i", S2C_CONNECTION, host_client->userid, NET_AdrToString(host_client->netchan.remote_address), bIsSecure, build_number()
 #ifdef REHLDS_FIXES
@@ -3746,7 +3751,9 @@ void SV_Rcon(netadr_t *net_from_)
 // whose address matches the sender.
 void SV_SeqAdopt(void)
 {
-	if (sv_relay_seqadopt.value == 0.0f || Cmd_Argc() < 5)
+	// Accepted when the integrated redirect feature is on (origin-forwarder path) or the legacy external
+	// relay flag is set. Both drive the same netchan adoption.
+	if ((sv_relay_seqadopt.value == 0.0f && sv_redirect_enable.value == 0.0f) || Cmd_Argc() < 5)
 		return;
 
 	int incomingSequence = Q_atoi(Cmd_Argv(1));
@@ -4038,6 +4045,13 @@ void SV_ReadPackets(void)
 			if (NET_CompareAdr(net_from, cl->netchan.remote_address) != TRUE)
 			{
 				continue;
+			}
+
+			// If this client is being redirected, forward its datagram to the destination instead of
+			// processing it locally. No-op unless sv_redirect_enable is 1 and the client is mid-redirect.
+			if (SV_Redirect_FilterClientPacket(cl))
+			{
+				break;
 			}
 
 			if (Netchan_Process(&cl->netchan))
@@ -5346,6 +5360,12 @@ void SV_SendClientMessages(void)
 		if ((!cl->active && !cl->connected && !cl->spawned) || cl->fakeclient)
 			continue;
 
+		// While this client is being redirected, all of its client-facing traffic comes from the destination
+		// through the forwarder; the origin must not transmit its own packets into that stream. No-op unless
+		// sv_redirect_enable is 1 and the client is mid-redirect.
+		if (SV_Redirect_IsForwarding(cl))
+			continue;
+
 		if (cl->skip_message)
 		{
 			cl->skip_message = FALSE;
@@ -6365,6 +6385,9 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #endif
 	g_psv.active = TRUE;
 	g_psv.state = ss_active;
+
+	// Reload the redirect destination whitelist once per map (no-op unless sv_redirect_enable is 1).
+	SV_Redirect_LoadWhitelist();
 	ContinueLoadingProgressBar("Server", 10, 0.0f);
 
 	if (!runPhysics)
@@ -8424,6 +8447,7 @@ void EXT_FUNC SV_Frame_Internal()
 	g_psv.oldtime = g_psv.time;
 	SV_CheckCmdTimes();
 	SV_ReadPackets();
+	SV_Redirect_RunFrame();
 	if (SV_IsSimulating())
 	{
 		SV_Physics();
@@ -8559,6 +8583,7 @@ void SV_Init(void)
 	Cmd_AddCommand("sendres", SV_SendRes_f);
 	Cmd_AddCommand("sendents", SV_SendEnts_f);
 	Cmd_AddCommand("fullupdate", SV_FullUpdate_f);
+	SV_Redirect_RegisterCommands();
 
 	Cvar_RegisterVariable(&sv_failuretime);
 	Cvar_RegisterVariable(&sv_voiceenable);
@@ -8577,6 +8602,7 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_logrelay);
 	Cvar_RegisterVariable(&sv_lan);
 	Cvar_RegisterVariable(&sv_relay_seqadopt);
+	SV_Redirect_RegisterCvars();
 	Cvar_DirectSet(&sv_lan, PF_IsDedicatedServer() ? "0" : "1");
 	Cvar_RegisterVariable(&sv_lan_rate);
 	Cvar_RegisterVariable(&sv_proxies);
