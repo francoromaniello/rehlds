@@ -113,6 +113,11 @@ int giNextUserMsg = 64;
 
 cvar_t sv_lan = { "sv_lan", "0", 0, 0.0f, NULL };
 cvar_t sv_lan_rate = { "sv_lan_rate", "20000.0", 0, 0.0f, NULL };
+// HLDS-Proxy relay seamless-redirect support: when 1, a freshly connecting client may carry a "seqadopt"
+// connectionless packet that makes its netchan adopt the sequence/reliable state of the netchan it is
+// migrating from, so the relay can forward byte-for-byte with zero translation (one continuous sequence
+// space, like a real changelevel). Off by default; only meaningful for a server fronted by the relay.
+cvar_t sv_relay_seqadopt = { "sv_relay_seqadopt", "0", 0, 0.0f, NULL };
 cvar_t sv_aim = { "sv_aim", "1", FCVAR_SERVER | FCVAR_ARCHIVE , 0.0f, NULL };
 cvar_t sv_allow_autoaim = { "sv_allow_autoaim", "1", FCVAR_SERVER | FCVAR_ARCHIVE, 0.0f, NULL };
 
@@ -3731,6 +3736,45 @@ void SV_Rcon(netadr_t *net_from_)
 	SV_EndRedirect();
 }
 
+// HLDS-Proxy relay seamless redirect: make a just-connected client's netchan adopt the sequence and
+// reliable-toggle state of the netchan it is migrating from, so the relay in front of this server can
+// forward byte-for-byte with zero translation (one continuous sequence space, exactly like a real
+// changelevel). The relay sends this connectionless packet from the same upstream socket it used to
+// connect the client, right after the connect and before the client's "new", so the values take effect
+// before any netchan traffic. Format: "seqadopt <incoming_seq> <outgoing_seq> <incoming_reliable_bit>
+// <reliable_bit>". Guarded by sv_relay_seqadopt and only applied to a connected, not-yet-spawned slot
+// whose address matches the sender.
+void SV_SeqAdopt(void)
+{
+	if (sv_relay_seqadopt.value == 0.0f || Cmd_Argc() < 5)
+		return;
+
+	int incomingSequence = Q_atoi(Cmd_Argv(1));
+	int outgoingSequence = Q_atoi(Cmd_Argv(2));
+	int incomingReliable = Q_atoi(Cmd_Argv(3)) ? 1 : 0;
+	int reliable = Q_atoi(Cmd_Argv(4)) ? 1 : 0;
+
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (!cl->connected || cl->spawned || cl->active)
+			continue;
+		if (!NET_CompareAdr(net_from, cl->netchan.remote_address))
+			continue;
+
+		netchan_t *chan = &cl->netchan;
+		chan->incoming_sequence = incomingSequence;
+		chan->incoming_acknowledged = incomingSequence;
+		chan->outgoing_sequence = outgoingSequence;
+		chan->incoming_reliable_sequence = incomingReliable;
+		chan->reliable_sequence = reliable;
+		chan->incoming_reliable_acknowledged = reliable;
+		Con_Printf("seqadopt: slot %d adopted in=%d out=%d ir=%d rs=%d\n",
+			i, incomingSequence, outgoingSequence, incomingReliable, reliable);
+		return;
+	}
+}
+
 void SV_ConnectionlessPacket(void)
 {
 	char *args;
@@ -3776,6 +3820,10 @@ void SV_ConnectionlessPacket(void)
 	else if (!Q_strcmp(c, "connect"))
 	{
 		SV_ConnectClient();
+	}
+	else if (!Q_strcmp(c, "seqadopt"))
+	{
+		SV_SeqAdopt();
 	}
 	else if (!Q_strcmp(c, "pstat"))
 	{
@@ -8523,6 +8571,7 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_minupdaterate);
 	Cvar_RegisterVariable(&sv_logrelay);
 	Cvar_RegisterVariable(&sv_lan);
+	Cvar_RegisterVariable(&sv_relay_seqadopt);
 	Cvar_DirectSet(&sv_lan, PF_IsDedicatedServer() ? "0" : "1");
 	Cvar_RegisterVariable(&sv_lan_rate);
 	Cvar_RegisterVariable(&sv_proxies);
