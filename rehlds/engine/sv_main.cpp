@@ -3786,6 +3786,15 @@ void SV_ConnectionlessPacket(void)
 	Cmd_TokenizeString(args);
 	c = Cmd_Argv(0);
 
+	// Checked before the single-byte query dispatch below: "seqadopt" begins with 's', which equals
+	// M2A_CHALLENGE, so the c[0] == M2A_CHALLENGE early-return would otherwise swallow it and SV_SeqAdopt
+	// would never run.
+	if (!Q_strcmp(c, "seqadopt"))
+	{
+		SV_SeqAdopt();
+		return;
+	}
+
 	if (!Q_strcmp(c, "ping") || (c[0] == A2A_PING && (c[1] == 0 || c[1] == '\n')))
 	{
 		SVC_Ping();
@@ -3820,10 +3829,6 @@ void SV_ConnectionlessPacket(void)
 	else if (!Q_strcmp(c, "connect"))
 	{
 		SV_ConnectClient();
-	}
-	else if (!Q_strcmp(c, "seqadopt"))
-	{
-		SV_SeqAdopt();
 	}
 	else if (!Q_strcmp(c, "pstat"))
 	{
