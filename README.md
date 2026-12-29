@@ -23,6 +23,32 @@ You can try playing on one of many servers that are using ReHLDS: [Game Tracker]
 <li>Performance optimizations (use of SSE for vector math for example) is another goal for the future</li>
 </ul>
 
+## Seamless player redirect (this fork)
+
+This fork can move an already-connected CS 1.6 / Half-Life client from one server
+to another **seamlessly** (like a `changelevel`: no reconnect prompt, nothing
+installed on the client), driven by the server, with no external relay. It works
+under the default `cl_filterstuffcmd 1`, same-host or cross-host, when **both**
+servers run this fork. It is **off by default** (`sv_redirect_enable 0` = stock
+behaviour).
+
+Quick start (in `server.cfg`):
+
+```
+sv_redirect_enable 1
+sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
+sv_redirect_timeout 10
+```
+
+- Players: type `/server` in chat to pick a destination from a menu.
+- Operators: `sv_redirect <#userid | name | all> <ip:port>` on the console;
+  `sv_redirect_reload` to re-read the list.
+
+Full documentation -- operator guide, cvars/commands, protocol mechanics,
+one-connection/multi-hop and map-change behaviour, technical findings, the
+stoppers we hit, the 4-server example deploy, and the tests -- is in
+**[docs/REDIRECT.md](docs/REDIRECT.md)**.
+
 ## 🛠 License
 
 ReHLDS is licensed under the [MIT License](./LICENSE).

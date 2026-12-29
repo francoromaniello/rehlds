@@ -66,6 +66,10 @@ cleanup() {
 	for pid in "${STARTED_PIDS[@]:-}"; do
 		[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
 	done
+	# Belt-and-suspenders: free exactly the throwaway ports this run owns.
+	for port in "$ORIGIN_PORT" "$DEST_PORT"; do
+		fuser -k "$port/udp" 2>/dev/null || true
+	done
 	sleep 0.5
 }
 trap cleanup EXIT
@@ -87,12 +91,14 @@ start_server() {
 	local fifo="$RUN_DIR/$name.console"
 	rm -f "$fifo"
 	mkfifo "$fifo"
-	( cd "$HLDS_DIR" && HOME="$HLDS_HOME" setsid bash -c 'exec stdbuf -oL -eL ./hlds_run "$@" <>"'"$fifo"'"' hlds-instance \
+	# exec-into hlds_run (which -norestart exec-into the engine) so $! is the real engine pid and the kill in
+	# cleanup reaches it directly (no setsid detachment that would orphan the process).
+	( cd "$HLDS_DIR"; exec env HOME="$HLDS_HOME" ./hlds_run \
 		-game "$HLDS_GAME" -norestart +ip "$BIND_IP" -port "$port" +sv_lan 1 +sv_timeout 60 \
 		+sv_redirect_enable 1 +sv_redirect_timeout "$REDIRECT_TIMEOUT" \
 		+sv_redirect_whitelist redirect_targets.txt \
 		+hostname "redirect-$name" +map "$map" +maxplayers "$MAXPLAYERS" -nomaster -insecure \
-		>"$log" 2>&1 ) &
+		<>"$fifo" >"$log" 2>&1 ) &
 	STARTED_PIDS+=("$!")
 }
 

@@ -1,0 +1,4 @@
+// Server A (port 27015) -- destinations offered to A's players
+127.0.0.1:27016    Bounce Arena
+127.0.0.1:27017    Boot Camp
+127.0.0.1:27018    Datacore

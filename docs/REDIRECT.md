@@ -1,0 +1,347 @@
+# Seamless player redirect (in-engine)
+
+This fork can move an already-connected native Half-Life/Counter-Strike 1.6
+client from one server to another **seamlessly** -- the same way a `changelevel`
+feels, with no reconnect prompt, no password re-entry, and **nothing installed
+on the client** -- driven entirely by the server. There is no external relay or
+proxy: the capability lives inside ReHLDS.
+
+It works under `cl_filterstuffcmd 1` (the retail default that blocks stuffed
+`connect`/`retry`), same-host or cross-host, as long as **both** the origin and
+the destination run this fork.
+
+The feature is **off by default**. With `sv_redirect_enable 0` the engine
+behaves byte-for-byte like stock ReHLDS.
+
+---
+
+## 1. Quick start for server operators
+
+You do not need to be a programmer. Three steps:
+
+1. **Turn it on.** In your `server.cfg`:
+
+   ```
+   sv_redirect_enable 1
+   sv_redirect_whitelist "redirect_targets.txt"
+   sv_redirect_timeout 10
+   ```
+
+2. **List the servers you allow.** Create `redirect_targets.txt` in your game
+   directory (next to `maps/` and `server.cfg`, e.g. `cstrike/` or `valve/`).
+   One destination per line, optional friendly name:
+
+   ```
+   192.0.2.10:27015    Dust2 24/7
+   192.0.2.10:27016    Surf Beginner
+   203.0.113.5:27015   Retro Pub
+   ```
+
+   A copy you can edit is in `docs/redirect/redirect_targets.example.txt`. The
+   file is read once when a map starts; after editing it run `sv_redirect_reload`
+   on the console (or change the map).
+
+3. **Use it.**
+   - Players type `/server` (or `/servers`) in chat to open a menu of the
+     servers above and press a number to jump.
+   - Operators can move anyone from the console:
+     `sv_redirect <#userid | name | all> <ip:port>`.
+
+A full 4-server example (ports 27015-27018, each wired to the other three) is in
+`docs/redirect/mesh-4servers/`.
+
+### Host requirements
+
+The GoldSrc engine is 32-bit i386 (`engine_i486.so`). On a 64-bit Linux VPS,
+install the 32-bit runtime or the server will not start:
+
+- Debian/Ubuntu: `dpkg --add-architecture i386 && apt-get update && apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386`
+- RHEL/Alma/Rocky: `yum install -y glibc.i686 libstdc++.i686 zlib.i686`
+
+---
+
+## 2. Cvars and commands
+
+### Cvars
+
+| Cvar                   | Default               | Meaning |
+|------------------------|-----------------------|---------|
+| `sv_redirect_enable`   | `0`                   | Master switch. `0` = feature fully inert, stock behaviour. `1` = enabled. |
+| `sv_redirect_whitelist`| `redirect_targets.txt`| File (in the gamedir) listing allowed destinations / menu entries. |
+| `sv_redirect_timeout`  | `10`                  | Seconds to wait for the destination handshake and for the client to come back after the injected reconnect before giving up and dropping the player. |
+
+The legacy `sv_relay_seqadopt` cvar (used by the earlier external-relay PoC)
+still exists and still gates the `seqadopt` connectionless command. It is kept
+separate for backward compatibility; the integrated feature does **not** require
+it -- `sv_redirect_enable 1` is sufficient, and when the feature is on the
+engine also accepts `seqadopt` so a modified destination can adopt the client's
+sequence space. Leave `sv_relay_seqadopt` at `0` unless you are still driving the
+old relay.
+
+### Commands
+
+- `sv_redirect <#userid | name | all> <ip:port>` -- console/operator command.
+  Targets a player by `#userid`, by name, or `all`. The destination must match
+  the whitelist or the request is refused and the player is left untouched.
+- `sv_redirect_reload` -- reload the whitelist file without a map change.
+- `/server`, `/servers` -- player chat commands. Same thing: open the
+  interactive redirect menu (see below).
+
+### The `/server` menu
+
+Typing `/server` sends the player a native GoldSrc **ShowMenu** user message --
+the same mechanism AMXModX text menus use, which the retail client renders with
+no client-side mod. The player presses a number key; the client replies with
+`menuselect <n>`, which the engine turns into a redirect. Keys `1`..`8` are
+destinations, `9` is "Next" when the list is paginated, `0` exits.
+
+Only whitelist lines that are a **concrete address (exact IP + exact port) with a
+friendly name** appear as menu choices. Wildcard or port-less lines are security
+rules only (they bound what an operator's `sv_redirect` may target) and are never
+shown in the menu.
+
+### Whitelist file format
+
+```
+<address>[:port]   [friendly name]
+```
+
+| Pattern              | Matches                                   | In `/server` menu? |
+|----------------------|-------------------------------------------|--------------------|
+| `1.2.3.4:27015`      | exactly that IP and port                  | yes, if named      |
+| `1.2.3.4`            | that IP, **any** port                     | no (no exact port) |
+| `1.2.3.*`            | a whole `/24`, any port                   | no (wildcard)      |
+| `1.2.*.*`            | a whole `/16`, any port                   | no                 |
+| `0.0.0.0` / `*.*.*.*`| **any** IP, any port                      | no                 |
+| `0.0.0.0:27015`      | any IP, only port 27015                   | no                 |
+
+`//` and `#` start comments; blank lines are ignored.
+
+---
+
+## 3. How it works (protocol mechanics)
+
+### The constraint: `cl_filterstuffcmd 1`
+
+The retail client, with the default `cl_filterstuffcmd 1`, only honours a
+**stuffed `reconnect`**; stuffed `connect` and `retry` are filtered out. So the
+server cannot tell the client "go talk to server B at this address". The only
+move available is `reconnect`, which re-signons the client **on the same
+connection it already has**.
+
+### The model: origin-as-forwarder
+
+Because the client will only ever keep talking to the address it is already
+connected to (the origin), the origin stays in the path and **forwards packets**:
+
+1. The origin opens one dedicated UDP socket per redirected player (bound to
+   `INADDR_ANY`, so it works same-host and cross-host, never assuming loopback).
+2. The origin performs the destination's connection handshake on the player's
+   behalf over that socket (it replays the player's stored `connect` packet with
+   the destination's fresh challenge spliced in).
+3. The origin tells the destination to **adopt** the player's current netchan
+   sequence counters (see below), then injects a single whitelisted `reconnect`
+   stufftext to the client.
+4. The client runs `Netchan_Clear` (which keeps its sequence counters) and
+   re-signons -- its `new` goes to the origin, which now **forwards** the
+   player's datagrams to the destination and the destination's datagrams back to
+   the client, byte-for-byte, until the player disconnects.
+
+The client's address never changes from its point of view; it keeps talking to
+the origin the entire time.
+
+### Why sequence adoption is mandatory
+
+A GoldSrc netchan has a single, continuous sequence space per client:
+`incoming_sequence`, `outgoing_sequence`, and the reliable toggle bits. The
+client drops any packet whose sequence is `<= incoming_sequence`, and -- crucially
+-- the inner `clc_move` block is CRC'd and `COM_Munge2`'d with the **full**
+packet sequence number. So the client-to-server stream can only be forwarded
+unchanged if the destination continues the **same** sequence space.
+
+A fresh connect runs `Netchan_Setup`, which **zeroes** the counters -- that would
+desync the forwarded client instantly. A `reconnect` over the existing netchan
+runs only `Netchan_Clear`, which preserves the counters; that is exactly why a
+real `changelevel` is seamless. The destination must therefore **adopt** the
+client's live counters instead of starting from zero. That is what the
+`seqadopt <in> <out> <reliable_in_bit> <reliable_bit>` connectionless command
+does. Because the origin owns the real counters, it hands the destination exact
+values (no estimation).
+
+Without adoption the client sits discarding the destination's low-sequence
+packets and only recovers after its sequence counter happens to climb past the
+gap -- a visible **35-58 second** stall before `cl_timeout`. With adoption the
+handover completes in about a second.
+
+### One connection per player (multi-hop)
+
+A player's **real origin** -- the server where their actual UDP socket terminates
+-- owns exactly one forward socket for them. Every subsequent redirect
+**re-points** that single socket:
+
+- `A -> B`, then `A -> C` becomes `A -> C` directly. The forward is never
+  chained (`A -> B -> C`) and a second connection is never opened.
+- A redirect requested on a server where the player is only **forwarded in** (so
+  that server is a destination, not the real origin) is **routed back** to the
+  real origin via a `redirectback <ip:port>` control message on the same forward
+  socket. The origin validates it against its own whitelist and re-points. This
+  keeps the "one connection per player" invariant no matter where the request
+  originates (operator console on any server, or the player's own `/server`).
+
+The destination records who forwarded a player in (the origin's forward-socket
+address) when it processes `seqadopt`, so it knows where to send `redirectback`.
+
+### Map changes
+
+- **Destination `changelevel`:** the forwarded player rides it exactly like a
+  normal client -- the destination sends its `reconnect`, the player re-signons
+  over the adopted continuous sequence space, the origin forwards it all
+  verbatim. Seamless, no desync.
+- **Origin `changelevel`:** the origin is only the forwarder for a redirected
+  player, not their gameplay server. The engine therefore **excludes forwarded
+  players** from the origin's per-map client reset: it does not send them its own
+  `serverinfo`/`reconnect`, does not reset their netchan, and preserves their
+  forward socket and per-player state across the map load. The origin's map
+  change is **invisible** to the forwarded player (apart from a brief pause while
+  the origin loads, during which forwarding is suspended, like ordinary lag).
+
+  This is possible because the forward state lives in a parallel array
+  (`g_redirect[]`), **not** in the `client_t` slot that a changelevel resets.
+
+- **Known limitation:** the origin stays in the packet path as the forwarder, so
+  if the **origin process restarts or crashes**, its forwarded players drop.
+  Only map changes are transparent; an origin restart is not solvable with this
+  model.
+
+---
+
+## 4. Scope
+
+- **In scope:** same-host and cross-host redirects where **both** ends run this
+  fork. Any destination `ip:port`, local or remote.
+- **Out of scope:** a destination running unmodified HLDS/stock ReHLDS (it cannot
+  `seqadopt`, so the handover would stall). Any relay/proxy (there is none).
+
+---
+
+## 5. Technical findings and the stoppers we hit
+
+These are the concrete problems solved while building this, kept for whoever
+maintains it next.
+
+1. **Stuffed `connect`/`retry` are filtered (`cl_filterstuffcmd 1`).**
+   Confirmed on the real client (`Server tried to send invalid command:
+   "retry"`). Only `reconnect` survives. This is *the* reason the origin must
+   stay in the path and forward, rather than hand the client B's address.
+
+2. **Two-sequence-space heap corruption.** An early bridge that let the client
+   and destination run on different sequence spaces corrupted the client's
+   netchan state (the munged `clc_move` CRC is computed over the full sequence).
+   Fix: the destination adopts the client's exact sequence space; the
+   client-to-server stream is forwarded byte-for-byte with zero offset.
+
+3. **The `seqadopt` `'s'`-dispatch bug.** The connectionless `seqadopt` command
+   collided with the single-byte Steam query early-return in
+   `SV_ConnectionlessPacket` (`M2A_CHALLENGE == 's'` vs `"seqadopt"[0] == 's'`),
+   so it was being swallowed. Fixed (commit `b69fcdf`) by dispatching `seqadopt`
+   before that single-byte check.
+
+4. **The ~35-58 s climb.** When adoption did not run, the client discarded the
+   destination's low-sequence packets until its own counter climbed past the gap,
+   producing a long stall before `cl_timeout`. Adoption removes it; handover is
+   ~1 s.
+
+5. **`/server` was reaching the game mod, not the engine.** A client's `say` is
+   **not** an engine command -- `SV_ValidateClientCommand` rejects it and the
+   engine dispatches it to the game module (`pfnClientCommand`), which needs a
+   fully-spawned player. Hooking the engine's `Host_Say` (server-console say) was
+   therefore a dead end for client chat. Fix: intercept at
+   `SV_ParseStringCommand`, the engine boundary where every client `clc_stringcmd`
+   arrives, before it is handed to the mod. `say`/`say_team` beginning with
+   `/server` and `menuselect` are handled there; everything else falls through
+   untouched.
+
+6. **ShowMenu id must precede the menu.** The `ShowMenu` user message is
+   registered once per map (in `SV_Redirect_LoadWhitelist`) so its id is part of
+   every client's signon userreg before any menu is sent; otherwise the client
+   would receive a menu with an unknown message id.
+
+---
+
+## 6. Files changed
+
+### New
+
+| File | Why |
+|------|-----|
+| `rehlds/engine/sv_redirect.h` | Public surface of the feature: cvar externs, the whitelist-entry struct, pure matcher helpers, and the engine integration hooks. |
+| `rehlds/engine/sv_redirect.cpp` | The whole subsystem: whitelist parse/match, per-player forward socket + handshake + packet forwarding, multi-hop re-point, route-back control channel, the `/server` ShowMenu + `menuselect` flow, cvar/command registration, map-change exclusions via `IsForwarding`. |
+| `rehlds/unittests/redirect_tests.cpp` | Unit tests for the whitelist parser/matcher and the named-menu-option rule. |
+| `tests/redirect/run-e2e.sh` | Minimal headless smoke: two loopback instances, client redirected A->B seamlessly by the in-process forwarder (no relay). |
+| `tests/redirect/run-e2e-mesh.sh` | Fuller headless e2e (post-deploy): 4-instance mesh exercising `/server`, route-back/one-connection, destination changelevel, and origin changelevel. |
+| `tests/redirect/synthetic_client/` | Vendored headless native-protocol probe used by the e2e scripts. |
+| `docs/REDIRECT.md` | This document. |
+| `docs/redirect/redirect_targets.example.txt` | Commented example whitelist. |
+| `docs/redirect/server-origin.cfg`, `server-destination.cfg` | Example `server.cfg` fragments. |
+| `docs/redirect/mesh-4servers/` | Ready-to-use 4-server mesh config (per-server whitelists + cfgs + launcher + README). |
+
+### Modified
+
+| File | Change |
+|------|--------|
+| `rehlds/engine/sv_main.cpp` | Include the header; capture the client's connect packet in `SV_ConnectClient`; widen the `SV_SeqAdopt` gate to the feature cvar and record the forwarding origin (`SV_Redirect_MarkAdopted`); forward redirected client packets in `SV_ReadPackets`; pump the forwarder in `SV_Frame`; load the whitelist (and register `ShowMenu`) in `SV_ActivateServer`; register cvars/commands in `SV_Init`; skip forwarded players in `SV_SendClientMessages` and in both changelevel client loops (`SV_InactivateClients`, `SV_ActivateServer`). |
+| `rehlds/engine/sv_user.cpp` | Include the header; intercept `/server`/`menuselect` in `SV_ParseStringCommand` before the game-mod dispatch. |
+| `rehlds/engine/host.cpp` | Include the header; release a player's forward state in `SV_DropClient`. |
+| `rehlds/CMakeLists.txt` | Add `engine/sv_redirect.cpp` and `unittests/redirect_tests.cpp`. |
+
+---
+
+## 7. Tests
+
+### Unit tests (whitelist parser/matcher)
+
+Built into the existing ReHLDS unit-test target and run with the rest of the
+suite:
+
+```
+cmake -S rehlds -B build-unittests -DCMAKE_BUILD_TYPE=Unittests
+cmake --build build-unittests -j
+LD_LIBRARY_PATH=rehlds/lib/linux32 ./build-unittests/rehlds/engine_i486
+```
+
+The redirect cases cover exact `ip:port`, ip-only (any port), per-octet `*`
+wildcards, `0.0.0.0`/`*.*.*.*` = any, cross-host addresses, comment/blank
+handling, malformed-line rejection, and the "named concrete = menu option,
+wildcard = validation-only" rule.
+
+### Headless smoke (basic path, no relay)
+
+```
+tests/redirect/run-e2e.sh
+```
+
+Two loopback ReHLDS instances built from this tree (origin `:28015`,
+destination `:28016`) and the vendored synthetic client. It asserts the client
+reaches the origin's signon, a non-whitelisted redirect is rejected and leaves
+the client untouched, and a whitelisted redirect lands the client on the
+destination's signon seamlessly (sub-second, single handshake, single
+`reconnect`, no stall/retry/crash) while the origin forwards the datagrams. It
+also fires a cross-host (non-loopback) whitelisted-but-unreachable redirect to
+prove the forward path does not assume same-host.
+
+> Requires a throwaway HLDS install to run the two instances against (point
+> `HLDS_DIR` at it). It copies this fork's `engine_i486.so` in and never touches
+> a production install. All instances run on loopback `28xxx` ports.
+
+### Fuller headless e2e (post-deploy)
+
+```
+tests/redirect/run-e2e-mesh.sh
+```
+
+A 4-instance loopback mesh that additionally exercises the `/server` menu
+(client opens the menu and selects a key), route-back / one-connection (an
+operator request made on a destination is routed back to the real origin, which
+re-points its single forward), a `changelevel` on the destination (the player
+rides it), and a `changelevel` on the origin (invisible to the forwarded
+player). This is the granular battery intended to run after deployment.
