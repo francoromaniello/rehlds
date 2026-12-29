@@ -81,6 +81,13 @@ struct Options {
     int timeoutSeconds = kDefaultTimeoutSeconds;
     // Seconds to keep sending clc_move after the last expected signon, to exercise sustained two-way flow.
     int sustainSeconds = kDefaultSustainSeconds;
+    // Optional: once in-game, send this text as a "say" command (used to exercise the "/server" chat
+    // command), after sayDelaySeconds.
+    std::string sayText;
+    int sayDelaySeconds = 3;
+    // Optional: after the say (used to open the "/server" menu), send "menuselect <n>" to pick an option.
+    int menuSelect = 0;
+    int selectDelaySeconds = 2;
 };
 
 void printEvent(const std::string &line) { std::cout << line << std::endl; }
@@ -103,6 +110,19 @@ public:
             }
             if (finished(now)) {
                 return report() ? EXIT_SUCCESS : EXIT_FAILURE;
+            }
+            if (!options_.sayText.empty() && !sayDone_ && saySendTime_ != Clock::time_point{} && now >= saySendTime_) {
+                // Exercise the "/server" chat command: once in-game, say it like a real player would.
+                queueStringCommand(std::format("say \"{}\"", options_.sayText));
+                sayDone_ = true;
+                printEvent(std::format("SAY \"{}\"", options_.sayText));
+            }
+            if (options_.menuSelect > 0 && sayDone_ && !selectDone_ &&
+                now >= saySendTime_ + std::chrono::seconds(options_.selectDelaySeconds)) {
+                // The player pressing a key on the ShowMenu: the retail client answers with "menuselect <n>".
+                queueStringCommand(std::format("menuselect {}", options_.menuSelect));
+                selectDone_ = true;
+                printEvent(std::format("MENUSELECT {}", options_.menuSelect));
             }
             if (sustainDeadline_ != Clock::time_point{} && now >= nextReliableKeepalive_) {
                 // Keep one reliable in flight throughout the sustain window. queueStringCommand appends; the
@@ -544,6 +564,9 @@ private:
             return false;
         }
         ++serverInfosSeen_;
+        if (serverInfosSeen_ == 1 && !options_.sayText.empty()) {
+            saySendTime_ = Clock::now() + std::chrono::seconds(options_.sayDelaySeconds);
+        }
         printEvent(std::format("SERVERINFO protocol={} spawncount={} playernum={} gamedir={} hostname=\"{}\" map={} "
                                "bytes={} fragments={}",
                                *protocol, *spawnCount, *playerNumber, *gameDirectory, *hostName, *mapName,
@@ -625,6 +648,9 @@ private:
     int resourceListsSeen_ = 0;
 
     bool sendMoves_ = false;
+    bool sayDone_ = false;
+    bool selectDone_ = false;
+    Clock::time_point saySendTime_{};
     Clock::time_point sustainDeadline_{};
     Clock::time_point nextReliableKeepalive_{};
     std::uint64_t reliableQueued_ = 0;
@@ -639,7 +665,8 @@ private:
 
 void printUsage() {
     std::cerr << "usage: synthetic-client --server <host:port> [--name <player>] [--expect-serverinfos <n>] "
-                 "[--timeout <seconds>] [--sustain <seconds>]\n";
+                 "[--timeout <seconds>] [--sustain <seconds>] [--say <text>] [--say-delay <seconds>] "
+                 "[--select <n>] [--select-delay <seconds>]\n";
 }
 
 } // namespace
@@ -659,6 +686,14 @@ int main(int argc, char **argv) {
             options.timeoutSeconds = std::atoi(value);
         } else if (option == "--sustain") {
             options.sustainSeconds = std::atoi(value);
+        } else if (option == "--say") {
+            options.sayText = value;
+        } else if (option == "--say-delay") {
+            options.sayDelaySeconds = std::atoi(value);
+        } else if (option == "--select") {
+            options.menuSelect = std::atoi(value);
+        } else if (option == "--select-delay") {
+            options.selectDelaySeconds = std::atoi(value);
         } else {
             printUsage();
             return EXIT_FAILURE;
