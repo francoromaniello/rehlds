@@ -96,7 +96,7 @@ console() { echo "$1" > "$RUN_DIR/$2.console"; }
 # ---------------------------------------------------------------------------------------------------------
 
 echo "=== build engine + synthetic client"
-cmake -S "$REPO_DIR/rehlds" -B "$REPO_DIR/build" -DCMAKE_BUILD_TYPE="" >/dev/null 2>&1 || true
+cmake -S "$REPO_DIR/rehlds" -B "$REPO_DIR/build" -DCMAKE_BUILD_TYPE="" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 >/dev/null 2>&1 || true
 cmake --build "$REPO_DIR/build" --target engine -j "$(nproc)" >/dev/null
 g++ -std=c++23 -O2 -I"$REPO_DIR/tests/redirect/synthetic_client" \
 	"$REPO_DIR/tests/redirect/synthetic_client/main.cpp" \
@@ -108,7 +108,7 @@ g++ -std=c++23 -O2 -I"$REPO_DIR/tests/redirect/synthetic_client" \
 
 echo "=== install this fork's engine into $HLDS_DIR (throwaway)"
 [ -f "$HLDS_DIR/hlds_run" ] || { echo "no HLDS install at $HLDS_DIR (set HLDS_DIR)"; exit 1; }
-cp "$REPO_DIR/build/rehlds/engine_i486.so" "$HLDS_DIR/engine_i486.so"
+cp "$REPO_DIR/build/engine_i486.so" "$HLDS_DIR/engine_i486.so"
 
 echo "=== write each server's whitelist (the other three, named; A lists B first so '/server 1' == B)"
 # A's entry for B uses an optional DISPLAY address ($DISPLAY_ADDR): forward to the loopback B port, but show

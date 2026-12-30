@@ -78,7 +78,7 @@ g++ -std=c++23 -O2 -I"$REPO_DIR/tests/redirect/synthetic_client" \
 	-lbz2 -o "$RUN_DIR/synthetic-client"
 
 [ -f "$HLDS_DIR/hlds_run" ] || { echo "no HLDS install at $HLDS_DIR (set HLDS_DIR)"; exit 1; }
-cp "$REPO_DIR/build/rehlds/engine_i486.so" "$HLDS_DIR/engine_i486.so"
+cp "$REPO_DIR/build/engine_i486.so" "$HLDS_DIR/engine_i486.so"
 printf '%s\n' "$BIND_IP:$B_PORT   Destination" > "$HLDS_DIR/$HLDS_GAME/redirect_targets.txt"
 
 echo "=== boot origin A ($A_MAP :$A_PORT) and destination B ($B_MAP :$B_PORT)"
