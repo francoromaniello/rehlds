@@ -8,6 +8,39 @@ In theory, it works. In my particular case, it added around 10ms of ping. Howeve
 
 It also gives me a chance to compare the coding capabilities of Claude (Opus, Fable) against local agents (Qwen 4.0) when working with C++ codebases.
 
+### Live proof-of-concept mesh
+
+Four interconnected servers running this fork. Connect to any of them and type
+`/server` in chat to hop between them seamlessly:
+
+| Server  | Address                |
+| ------- | ---------------------- |
+| Dust2   | `189.73.135.209:27015` |
+| Aztec   | `189.73.135.209:27016` |
+| Inferno | `189.73.135.209:27017` |
+| Nuke    | `189.73.135.209:27018` |
+
+Server &mdash; `rcon version` and `rcon stats`:
+
+```
+Protocol version 48
+Exe version 1.1.2.7/Stdio (cstrike)
+ReHLDS version: 3.15.0.943-dev
+Build date: 01:04:29 Dec 30 2026 (4645)
+Build from: https://github.com/francoromaniello/rehlds/commit/e1f21ae
+
+CPU   In    Out   Uptime  Users   FPS    Players
+ 1.33  2.26  1.78      33     4   92.83       1
+```
+
+Client &mdash; retail Steam CS 1.6, `version`:
+
+```
+Protocol version 48
+Exe version 1.1.2.7/Stdio (cstrike)
+Exe build: 19:06:31 Oct  7 2024 (10210)
+```
+
 #### ;Enjoy
 
 
