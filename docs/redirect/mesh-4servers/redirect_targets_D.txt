@@ -1,4 +1,4 @@
 // Server D (port 27018) -- destinations offered to D's players
-127.0.0.1:27015    Crossfire
-127.0.0.1:27016    Bounce Arena
-127.0.0.1:27017    Boot Camp
+127.0.0.1:27015    Dust2
+127.0.0.1:27016    Aztec
+127.0.0.1:27017    Inferno

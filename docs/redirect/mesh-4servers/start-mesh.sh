@@ -17,7 +17,7 @@ set -euo pipefail
 
 # ---- EDIT THESE ----
 HLDS_DIR="${HLDS_DIR:-/path/to/your/hlds}"      # dir with hlds_run + engine_i486.so
-GAME="${GAME:-valve}"                           # valve or cstrike
+GAME="${GAME:-cstrike}"                          # cstrike (Counter-Strike 1.6)
 MAXPLAYERS="${MAXPLAYERS:-16}"
 # One gamedir per instance (so each has its own redirect_targets.txt + server.cfg).
 # For the simplest demo these can all be the same dir IF you only need one shared
@@ -26,7 +26,7 @@ BIND_IP="${BIND_IP:-0.0.0.0}"
 # --------------------
 
 declare -A PORT=( [A]=27015 [B]=27016 [C]=27017 [D]=27018 )
-declare -A MAP=(  [A]=crossfire [B]=bounce [C]=boot_camp [D]=datacore )
+declare -A MAP=(  [A]=de_dust2 [B]=de_aztec [C]=de_inferno [D]=de_nuke )
 
 if [ ! -x "$HLDS_DIR/hlds_run" ]; then
 	echo "Set HLDS_DIR to your ReHLDS install (no hlds_run at $HLDS_DIR)." >&2

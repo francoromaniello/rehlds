@@ -58,6 +58,48 @@ install the 32-bit runtime or the server will not start:
 - Debian/Ubuntu: `dpkg --add-architecture i386 && apt-get update && apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386`
 - RHEL/Alma/Rocky: `yum install -y glibc.i686 libstdc++.i686 zlib.i686`
 
+### Deploy gotchas (learned on a real VPS)
+
+These bit us bringing the production mesh up on a fresh 64-bit VPS:
+
+- **Building on a very new CMake.** The tree's `cmake_minimum_required` predates
+  modern CMake's supported floor, so a recent system CMake aborts. Configure
+  with:
+
+  ```
+  cmake -S rehlds -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  cmake --build build --target engine -j
+  ```
+
+- **32-bit runtime libraries.** In addition to the libs above, a minimal VPS
+  usually also needs `lib32gcc-s1`:
+
+  ```
+  apt-get install -y libc6:i386 libstdc++6:i386 zlib1g:i386 lib32gcc-s1
+  ```
+
+- **Steam client validation.** A dedicated server validates clients through a
+  32-bit `steamclient.so`. If it is not found the server refuses connections
+  with `STEAM validation rejected`. Symlink the one shipped with HLDS into the
+  SDK path Steam looks up:
+
+  ```
+  mkdir -p /root/.steam/sdk32
+  ln -sf /path/to/hlds/steamclient.so /root/.steam/sdk32/steamclient.so
+  ```
+
+  (Adjust the home path for the user running the server.) The line
+  `[S_API FAIL] SteamAPI_Init() failed` in the console is **benign** on a
+  dedicated server and is not the cause of a rejection.
+
+- **Killing a server by pid from its command line.** `/proc/<pid>/cmdline` is
+  **NUL-separated**, so `grep "port 27015"` (with a space) never matches. When
+  scripting a targeted kill, translate the NULs first:
+
+  ```
+  tr '\0' ' ' < /proc/<pid>/cmdline   # then grep for "port 27015"
+  ```
+
 ---
 
 ## 2. Cvars and commands

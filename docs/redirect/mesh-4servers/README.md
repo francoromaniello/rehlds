@@ -24,7 +24,7 @@ and one helper:
 | A      | 27015 | B, C, D      |
 | B      | 27016 | A, C, D      |
 | C      | 27017 | A, B, D      |
-| D      | 27018 | A, B, D (+A) |
+| D      | 27018 | A, B, C      |
 
 All four use `127.0.0.1` here because they share a host. For a cross-host mesh,
 replace `127.0.0.1` in each `redirect_targets_*.txt` with the real IPs; nothing
@@ -34,7 +34,7 @@ else changes (the forwarder binds `INADDR_ANY`, so it routes to any address).
 
 For each instance you need its own game directory (so each can hold its own
 `redirect_targets_*.txt` and `server.cfg`). The simplest layout is four copies
-of the `valve/` (or `cstrike/`) gamedir, or four separate installs. Then, per
+of the `cstrike/` gamedir, or four separate installs. Then, per
 instance `N`:
 
 1. Copy `redirect_targets_<N>.txt` into that instance's gamedir as
