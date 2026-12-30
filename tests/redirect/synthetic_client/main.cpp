@@ -147,7 +147,11 @@ private:
     enum class State { RequestingChallenge, Connecting, Connected };
 
     bool signonsComplete() const {
-        return serverInfosSeen_ >= options_.expectedServerInfos && resourceListsSeen_ >= options_.expectedServerInfos;
+        // Reached the expected number of signons (hops) AND the LATEST one finished its resource list. We
+        // do not require one resource list per hop: when redirects are driven back-to-back an intermediate
+        // server's resource list is superseded by the next reconnect before it arrives, which is expected.
+        // What matters is that the final destination signed the client on completely.
+        return serverInfosSeen_ >= options_.expectedServerInfos && currentSignonHasResources_;
     }
 
     bool finished(Clock::time_point now) const {
@@ -545,6 +549,7 @@ private:
         if (command != goldsrc::kSvcServerInfo) {
             // The only other fragmented message this client provokes is the answer to "sendres".
             ++resourceListsSeen_;
+            currentSignonHasResources_ = true;
             printEvent(std::format("RESOURCE_LIST bytes={} fragments={} first_svc={}", message.size(), fragmentCount,
                                    command ? static_cast<int>(*command) : -1));
             return true;
@@ -564,6 +569,7 @@ private:
             return false;
         }
         ++serverInfosSeen_;
+        currentSignonHasResources_ = false; // a new signon started; wait for its resource list
         if (serverInfosSeen_ == 1 && !options_.sayText.empty()) {
             saySendTime_ = Clock::now() + std::chrono::seconds(options_.sayDelaySeconds);
         }
@@ -646,6 +652,7 @@ private:
 
     int serverInfosSeen_ = 0;
     int resourceListsSeen_ = 0;
+    bool currentSignonHasResources_ = false;
 
     bool sendMoves_ = false;
     bool sayDone_ = false;
