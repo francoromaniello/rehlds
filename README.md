@@ -58,6 +58,9 @@ sv_redirect_enable 1
 sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
 sv_redirect_timeout 10
 sv_redirect_release 1                           // free the left-behind slot at once (default on)
+sv_redirect_offload_anchor 1                    // free the origin slot of a forwarded-away player too (default on)
+sv_redirect_max_sessions 32                     // max offloaded relay sessions held outside the player array
+sv_redirect_session_timeout 60                  // tear down a relay session after this long with no client traffic
 ```
 
 - Players: type `/server` in chat to pick a destination from a menu.
@@ -68,6 +71,14 @@ sv_redirect_release 1                           // free the left-behind slot at 
   drops the slot on each server the player leaves within ~1 s instead of waiting
   for that server's `sv_timeout`, so one player no longer pins a slot on every
   server it passed through.
+- Anchor offload (`sv_redirect_offload_anchor 1`, default): the origin does not
+  keep a counted, playable slot just to relay a forwarded-away player. Once the
+  handover is confirmed it moves the forward into a lightweight relay session held
+  outside the player array and frees the `client_t` slot -- without touching the
+  forward socket or the client's live session -- so the player stops counting in
+  `maxplayers` / `status` / A2S on the origin and that slot can host a new real
+  player, while the origin keeps relaying both ways. Set it to `0` to keep the
+  old anchor-in-a-slot behaviour.
 
 Full documentation -- operator guide, cvars/commands, protocol mechanics,
 one-connection/multi-hop and map-change behaviour, technical findings, the

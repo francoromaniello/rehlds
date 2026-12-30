@@ -37,6 +37,15 @@
 // The forward state lives in a parallel array, not in client_t, specifically so it survives the origin's
 // own map changes (which reset client_t): an origin changelevel is invisible to a forwarded player.
 //
+// Anchor offload (sv_redirect_offload_anchor, default 1): the origin does not keep a playable client_t slot
+// just to anchor the forward. Once the handover is confirmed (the player is demonstrably on the destination),
+// the forward state is migrated out of the player-slot array into a standalone "relay session" (a pool sized
+// by sv_redirect_max_sessions, held outside client_t), and the origin's client_t slot is freed WITHOUT
+// closing the forward socket or disconnecting the player. The origin then stops counting the player in
+// maxplayers / status / A2S and that playable slot becomes available to a new real player, yet keeps relaying
+// the player both ways through the relay session. With the cvar 0 the forward stays anchored in the client_t
+// slot, exactly as before.
+//
 // Everything here is inert unless sv_redirect_enable is 1; with it 0 the engine behaves byte-identically to
 // stock.
 
@@ -44,6 +53,9 @@ extern cvar_t sv_redirect_enable;
 extern cvar_t sv_redirect_whitelist;
 extern cvar_t sv_redirect_timeout;
 extern cvar_t sv_redirect_release;
+extern cvar_t sv_redirect_offload_anchor;
+extern cvar_t sv_redirect_max_sessions;
+extern cvar_t sv_redirect_session_timeout;
 
 const int REDIRECT_IP_OCTETS = 4;
 const int REDIRECT_NAME_MAX = 48;
@@ -85,6 +97,14 @@ void SV_Redirect_MarkAdopted(client_t *cl, const netadr_t *originControl); // fr
 void SV_Redirect_HandleReleaseCommand(const netadr_t *from); // from SV_ConnectionlessPacket, on the destination being abandoned
 void SV_Redirect_RunFrame(void);                    // from SV_Frame, after SV_ReadPackets
 bool SV_Redirect_FilterClientPacket(client_t *cl);  // from SV_ReadPackets; true when the packet was forwarded
+// From the very top of SV_ReadPackets, before the connectionless/new-connection dispatch: routes a datagram
+// whose source matches an offloaded player's relay session (a forwarded-away player who no longer owns a
+// client_t). Returns true when the datagram was consumed by the relay forwarder; a connectionless datagram
+// from such a source instead tears the session down and returns false so normal handling proceeds.
+bool SV_Redirect_FilterSessionPacket(const netadr_t *from, unsigned char *data, int len);
+// Defined in host.cpp: frees an origin client_t slot whose player has just been migrated to a relay session,
+// releasing the engine slot (maxplayers/status/A2S) and notifying the mod, but sending nothing to the player.
+void SV_Redirect_FreeClientSlot(client_t *cl);
 bool SV_Redirect_IsForwarding(const client_t *cl);  // true only on the player's real origin while it forwards them
 bool SV_Redirect_SayCommand(client_t *cl, const char *cmd); // from SV_ParseStringCommand; true when "/server" handled
 void SV_Redirect_ClientCleanup(const client_t *cl); // from SV_DropClient, to release the client's forward state

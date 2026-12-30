@@ -422,6 +422,8 @@ void Host_ClientCommands(const char *fmt, ...)
 	va_end(argptr);
 }
 
+void SV_ClearClientSlotState(client_t *cl);
+
 void EXT_FUNC SV_DropClient_hook(IGameClient* cl, bool crash, const char *string)
 {
 	SV_DropClient_internal(cl->GetClient(), crash ? TRUE : FALSE, string);
@@ -495,6 +497,15 @@ void SV_DropClient_internal(client_t *cl, qboolean crash, const char *string)
 		msg_readcount = net_message.cursize;
 #endif // REHLDS_FIXES
 
+	SV_ClearClientSlotState(cl);
+}
+
+// The engine-slot teardown shared by SV_DropClient_internal and the redirect anchor offload: clears the
+// netchan and every client_t flag/field so the slot stops counting in maxplayers/status/A2S and becomes
+// reusable, notifies Steam/mod bookkeeping, and refreshes the player list. It deliberately sends NOTHING to
+// the peer, so the caller controls whether (and how) the client is told it was dropped.
+void SV_ClearClientSlotState(client_t *cl)
+{
 	Netchan_Clear(&cl->netchan);
 
 	Steam_NotifyClientDisconnect(cl);
@@ -530,6 +541,22 @@ void SV_DropClient_internal(client_t *cl, qboolean crash, const char *string)
 	SV_SendFullClientUpdateForAll(cl);
 
 	NotifyDedicatedServerUI("UpdatePlayers");
+}
+
+// Frees an origin client_t slot whose player has just been migrated to a redirect relay session. The engine
+// slot (and its maxplayers/status/A2S accounting) is released and the mod is told the player disconnected,
+// but -- unlike SV_DropClient -- nothing is sent to the client: it is mid-game on the destination, reached
+// only through the relay session now, and a svc_disconnect would end that live session. The caller has already
+// moved the forward state out of this slot, so the redirect cleanup here is a harmless reset.
+void SV_Redirect_FreeClientSlot(client_t *cl)
+{
+	if (cl->edict && cl->spawned)
+		gEntityInterface.pfnClientDisconnect(cl->edict);
+
+	Sys_Printf("Offloaded %s from server to a redirect relay session (origin slot freed)\n", cl->name);
+
+	SV_Redirect_ClientCleanup(cl);
+	SV_ClearClientSlotState(cl);
 }
 
 void Host_ClearClients(qboolean bFramesOnly)

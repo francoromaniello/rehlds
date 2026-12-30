@@ -52,8 +52,21 @@ cvar_t sv_redirect_timeout = { "sv_redirect_timeout", "10", 0, 0.0f, nullptr };
 // Proactively free the slot a player leaves behind on a destination (on a re-point or an origin teardown)
 // instead of waiting for that server's sv_timeout. Default on; set to 0 to fall back to timeout-only release.
 cvar_t sv_redirect_release = { "sv_redirect_release", "1", 0, 0.0f, nullptr };
+// Offload the anchor off the origin's player array: once a handover is confirmed, migrate the forward into a
+// standalone relay session and free the origin's playable client_t slot (so the forwarded-away player no
+// longer counts in maxplayers / status / A2S), while still relaying both ways. Default on; set to 0 to keep
+// the forward anchored in the client_t slot as before.
+cvar_t sv_redirect_offload_anchor = { "sv_redirect_offload_anchor", "1", 0, 0.0f, nullptr };
+// How many offloaded relay sessions this origin may hold at once (0..REDIRECT_SESSION_POOL_MAX). When the pool
+// is full the origin keeps the player anchored in its client_t slot instead (best-effort offload).
+cvar_t sv_redirect_max_sessions = { "sv_redirect_max_sessions", "32", 0, 0.0f, nullptr };
+// Seconds a relay session may go without any datagram from its real client before it is assumed gone and torn
+// down (socket closed, current destination released). Mirrors sv_timeout for an ordinary client.
+cvar_t sv_redirect_session_timeout = { "sv_redirect_session_timeout", "60", 0, 0.0f, nullptr };
 
 const int REDIRECT_MAX_WHITELIST_ENTRIES = 256;
+// Compile-time ceiling on the relay-session pool; sv_redirect_max_sessions caps how many are actually usable.
+const int REDIRECT_SESSION_POOL_MAX = 128;
 // How far above the sequence the client last received the destination's adopted outgoing_sequence starts,
 // leaving room for the reconnect injection(s) so the destination's first packet lands strictly after them.
 const int REDIRECT_SEQ_MARGIN = 16;
@@ -109,11 +122,13 @@ enum redirect_hs_t
 	REDIRECT_HS_CONNECTING, // connect sent to penDest
 };
 
-// Per-slot forward state, kept in a parallel array because (a) client_t is ABI-locked
-// (struct_offsets_tests) and (b) it MUST survive the origin's own changelevel, which resets client_t.
-struct redirect_client_t
+// The origin-role forward state for one player: this server relays the player's datagrams to a destination
+// through a single dedicated socket. It is held either inside a client_t slot (redirect_client_t, the first
+// hop and the offload-disabled path) or inside a standalone relay session (redirect_session_t, after the
+// anchor is offloaded off the player array). Keeping it a self-contained struct lets the same forwarder code
+// drive both without duplication.
+struct redirect_forward_t
 {
-	// --- origin role: this server forwards this player through a single socket ---
 	redirect_state_t state;
 	redirect_socket_t sock; // the one and only forward socket for this player (INV when none)
 	netadr_t curDest;       // the destination currently serving the player
@@ -134,8 +149,8 @@ struct redirect_client_t
 	double nextReconnect;
 	double reconnectDeadline;
 
-	// netchan tracker: seeded from cl->netchan on the first hop, kept live from forwarded packet headers so
-	// a re-point (next hop) seqadopt is accurate even though the origin's own netchan for this slot froze.
+	// netchan tracker: seeded from the client's netchan on the first hop, kept live from forwarded packet
+	// headers so a re-point (next hop) seqadopt is accurate even though the origin's own netchan froze.
 	int clientSeq;
 	int seqToClient;
 	int reliableBitToClient;
@@ -143,6 +158,14 @@ struct redirect_client_t
 
 	unsigned char connectPacket[REDIRECT_CONNECT_PACKET_MAX];
 	int connectPacketLen;
+};
+
+// Per-slot state, kept in a parallel array because (a) client_t is ABI-locked (struct_offsets_tests) and
+// (b) it MUST survive the origin's own changelevel, which resets client_t.
+struct redirect_client_t
+{
+	// --- origin role: this server forwards this player through a single socket ---
+	redirect_forward_t fwd;
 
 	// --- destination role: the player was forwarded in; their real origin is elsewhere ---
 	bool adoptedIn;
@@ -153,11 +176,39 @@ struct redirect_client_t
 	int menuPage;
 };
 
+// A relay session: the forward for a player the origin has offloaded off its player array. It owns the same
+// forward state as a client slot but has no client_t; the real client is reached directly by clientAddr.
+struct redirect_session_t
+{
+	bool inUse;
+	netadr_t clientAddr;          // the real client's peer address on the origin's NS_SERVER socket
+	char name[REDIRECT_NAME_MAX]; // last known player name, for logging only
+	double lastActivity;          // realtime of the last datagram from the client, for the vanished-client timeout
+	redirect_forward_t fwd;
+};
+
 static redirect_client_t g_redirect[MAX_CLIENTS];
+static redirect_session_t g_redirectSessions[REDIRECT_SESSION_POOL_MAX];
 
 static bool SV_Redirect_Enabled(void)
 {
 	return sv_redirect_enable.value != 0.0f;
+}
+
+static bool SV_Redirect_OffloadEnabled(void)
+{
+	return sv_redirect_offload_anchor.value != 0.0f;
+}
+
+// Active cap on the relay-session pool, clamped to the compile-time ceiling.
+static int SV_Redirect_SessionLimit(void)
+{
+	int limit = (int)sv_redirect_max_sessions.value;
+	if (limit < 0)
+		limit = 0;
+	if (limit > REDIRECT_SESSION_POOL_MAX)
+		limit = REDIRECT_SESSION_POOL_MAX;
+	return limit;
 }
 
 static int SV_Redirect_SlotOf(const client_t *cl)
@@ -508,14 +559,14 @@ static void SV_Redirect_SendToDest(redirect_socket_t s, const netadr_t *dest, co
 // player's forward socket so the destination sees it coming from exactly the peer address it adopted, which
 // is how it matches the slot (see SV_Redirect_HandleReleaseCommand). Best-effort, connectionless; it never
 // touches the real client and the origin keeps relaying the client to its current destination unaffected.
-static void SV_Redirect_SendRelease(redirect_client_t *st, const netadr_t *dest)
+static void SV_Redirect_SendRelease(redirect_forward_t *fwd, const netadr_t *dest)
 {
-	if (sv_redirect_release.value == 0.0f || st->sock == REDIRECT_INVALID_SOCKET || dest->type != NA_IP)
+	if (sv_redirect_release.value == 0.0f || fwd->sock == REDIRECT_INVALID_SOCKET || dest->type != NA_IP)
 		return;
 
 	char msg[64];
 	int n = Q_snprintf(msg, sizeof(msg), "\xFF\xFF\xFF\xFF%s\n", REDIRECT_RELEASE_COMMAND);
-	SV_Redirect_SendToDest(st->sock, dest, msg, n);
+	SV_Redirect_SendToDest(fwd->sock, dest, msg, n);
 	Con_Printf("sv_redirect: released abandoned destination %s\n", NET_AdrToString(*dest));
 }
 
@@ -541,13 +592,13 @@ static int SV_Redirect_PeekReliableAckBit(const unsigned char *d)
 // Builds and sends one svc_stufftext "reconnect" packet in the client's sequence space. Under
 // cl_filterstuffcmd 1 the client honours only "reconnect": it runs Netchan_Clear (which preserves the
 // sequence counters) and re-sends "new" over the SAME netchan, so there is no visible reconnect prompt.
-static void SV_Redirect_SendReconnect(redirect_client_t *st, const netadr_t *clientAddr)
+static void SV_Redirect_SendReconnect(redirect_forward_t *fwd, const netadr_t *clientAddr)
 {
 	unsigned char buf[64];
-	int seq = ++st->seqToClient;
+	int seq = ++fwd->seqToClient;
 
 	uint32 w1 = (uint32)seq | (1u << 31); // reliable payload
-	uint32 w2 = (uint32)st->clientSeq | ((uint32)(st->reliableBitToClient & 1) << 31);
+	uint32 w2 = (uint32)fwd->clientSeq | ((uint32)(fwd->reliableBitToClient & 1) << 31);
 	*(uint32 *)(buf) = w1;
 	*(uint32 *)(buf + 4) = w2;
 
@@ -566,12 +617,12 @@ static void SV_Redirect_SendReconnect(redirect_client_t *st, const netadr_t *cli
 	NET_SendPacket(NS_SERVER, len, buf, to);
 }
 
-static void SV_Redirect_SendSeqAdopt(redirect_client_t *st, redirect_socket_t s, const netadr_t *dest)
+static void SV_Redirect_SendSeqAdopt(redirect_forward_t *fwd, redirect_socket_t s, const netadr_t *dest)
 {
-	int incoming = st->clientSeq;
-	int outgoing = st->seqToClient + REDIRECT_SEQ_MARGIN;
-	int incomingReliable = st->reliableBitToClient & 1;
-	int reliable = st->clientReliableAck & 1;
+	int incoming = fwd->clientSeq;
+	int outgoing = fwd->seqToClient + REDIRECT_SEQ_MARGIN;
+	int incomingReliable = fwd->reliableBitToClient & 1;
+	int reliable = fwd->clientReliableAck & 1;
 
 	char data[128];
 	int n = Q_snprintf(data, sizeof(data), "\xFF\xFF\xFF\xFF" "seqadopt %d %d %d %d\n",
@@ -586,22 +637,22 @@ static void SV_Redirect_SendSeqAdopt(redirect_client_t *st, redirect_socket_t s,
 // Destination handshake, performed by the origin on the player's behalf (on the single forward socket)
 // ---------------------------------------------------------------------------------------------------------
 
-static void SV_Redirect_SendGetChallenge(redirect_client_t *st)
+static void SV_Redirect_SendGetChallenge(redirect_forward_t *fwd)
 {
 	const char *msg = "\xFF\xFF\xFF\xFF" "getchallenge steam\n";
-	SV_Redirect_SendToDest(st->sock, &st->penDest, msg, Q_strlen(msg) + 1);
+	SV_Redirect_SendToDest(fwd->sock, &fwd->penDest, msg, Q_strlen(msg) + 1);
 }
 
 // Replays the stored connect packet with the challenge token (index 2 of the connectionless body) replaced
 // by the one the destination just issued to our socket.
-static void SV_Redirect_SendConnect(redirect_client_t *st)
+static void SV_Redirect_SendConnect(redirect_forward_t *fwd)
 {
 	const int markerSize = 4;
-	if (st->connectPacketLen <= markerSize)
+	if (fwd->connectPacketLen <= markerSize)
 		return;
 
-	const unsigned char *body = st->connectPacket + markerSize;
-	int bodyLen = st->connectPacketLen - markerSize;
+	const unsigned char *body = fwd->connectPacket + markerSize;
+	int bodyLen = fwd->connectPacketLen - markerSize;
 
 	int begin = 0, tokenIndex = 0, i = 0;
 	for (; i < bodyLen && tokenIndex < 2; i++)
@@ -618,101 +669,104 @@ static void SV_Redirect_SendConnect(redirect_client_t *st)
 
 	unsigned char out[REDIRECT_CONNECT_PACKET_MAX + 64];
 	int outLen = markerSize + begin;
-	Q_memcpy(out, st->connectPacket, outLen);
+	Q_memcpy(out, fwd->connectPacket, outLen);
 
-	int challengeLen = Q_strlen(st->penChallenge);
-	Q_memcpy(out + outLen, st->penChallenge, challengeLen);
+	int challengeLen = Q_strlen(fwd->penChallenge);
+	Q_memcpy(out + outLen, fwd->penChallenge, challengeLen);
 	outLen += challengeLen;
 
 	int tailLen = bodyLen - end;
 	Q_memcpy(out + outLen, body + end, tailLen);
 	outLen += tailLen;
 
-	SV_Redirect_SendToDest(st->sock, &st->penDest, out, outLen);
+	SV_Redirect_SendToDest(fwd->sock, &fwd->penDest, out, outLen);
 }
 
-static void SV_Redirect_AbortPending(redirect_client_t *st, const char *reason)
+static void SV_Redirect_AbortPending(redirect_forward_t *fwd, const char *reason)
 {
-	Con_Printf("sv_redirect: handshake with %s aborted: %s\n", NET_AdrToString(st->penDest), reason);
-	st->pending = REDIRECT_HS_NONE;
+	Con_Printf("sv_redirect: handshake with %s aborted: %s\n", NET_AdrToString(fwd->penDest), reason);
+	fwd->pending = REDIRECT_HS_NONE;
 	// The single forward socket stays open if we are already forwarding to a current destination.
-	if (st->state == REDIRECT_IDLE)
-		SV_Redirect_CloseSocket(&st->sock);
+	if (fwd->state == REDIRECT_IDLE)
+		SV_Redirect_CloseSocket(&fwd->sock);
 }
 
-// The (pending) destination accepted: begin the handover. Seeds the tracker from the origin's live netchan
-// on the first hop (the player is still a local client), or keeps the already-live tracker on a re-point.
-static void SV_Redirect_BeginHandover(client_t *cl, redirect_client_t *st)
+// The (pending) destination accepted: begin the handover. On the first hop the tracker is seeded from the
+// client's live netchan (seed != nullptr, the player is still a local client); on a re-point the already-live
+// tracker is kept (seed == nullptr, as for a relay session with no client_t). clientAddr is where the
+// reconnect injection is sent, name is for logging.
+static void SV_Redirect_BeginHandover(redirect_forward_t *fwd, const netadr_t *clientAddr, const char *name,
+	const netchan_t *seed)
 {
 	// A re-point abandons the destination currently (or about to be) serving the player. Hold it so it can be
 	// released once the client is confirmed on the new destination; releasing it before then could strand a
 	// player mid-switch. The IDLE first hop has no previous destination to abandon.
-	bool abandoning = (st->state == REDIRECT_FORWARDING || st->state == REDIRECT_AWAIT_RECONNECT) &&
-	                  !SV_Redirect_SameAdr(st->curDest, st->penDest);
-	netadr_t abandoned = st->curDest;
+	bool abandoning = (fwd->state == REDIRECT_FORWARDING || fwd->state == REDIRECT_AWAIT_RECONNECT) &&
+	                  !SV_Redirect_SameAdr(fwd->curDest, fwd->penDest);
+	netadr_t abandoned = fwd->curDest;
 
-	if (st->state == REDIRECT_IDLE)
+	if (fwd->state == REDIRECT_IDLE && seed)
 	{
-		st->clientSeq = cl->netchan.incoming_sequence;
-		st->seqToClient = cl->netchan.outgoing_sequence > 0 ? cl->netchan.outgoing_sequence - 1 : 0;
-		st->reliableBitToClient = cl->netchan.incoming_reliable_sequence;
-		st->clientReliableAck = cl->netchan.incoming_reliable_acknowledged;
+		fwd->clientSeq = seed->incoming_sequence;
+		fwd->seqToClient = seed->outgoing_sequence > 0 ? seed->outgoing_sequence - 1 : 0;
+		fwd->reliableBitToClient = seed->incoming_reliable_sequence;
+		fwd->clientReliableAck = seed->incoming_reliable_acknowledged;
 	}
 
 	// Re-point this player's single forward to the new destination (A->C directly, never a chain).
-	st->curDest = st->penDest;
-	st->pending = REDIRECT_HS_NONE;
+	fwd->curDest = fwd->penDest;
+	fwd->pending = REDIRECT_HS_NONE;
 
 	if (abandoning)
 	{
 		// If an earlier hop left a destination still awaiting release, free it now: the client is certainly no
 		// longer on it. Never free the one we are re-pointing to, nor re-send for the same address.
-		if (st->pendingRelease &&
-		    !SV_Redirect_SameAdr(st->oldDest, abandoned) &&
-		    !SV_Redirect_SameAdr(st->oldDest, st->curDest))
-			SV_Redirect_SendRelease(st, &st->oldDest);
+		if (fwd->pendingRelease &&
+		    !SV_Redirect_SameAdr(fwd->oldDest, abandoned) &&
+		    !SV_Redirect_SameAdr(fwd->oldDest, fwd->curDest))
+			SV_Redirect_SendRelease(fwd, &fwd->oldDest);
 
-		st->oldDest = abandoned;
-		st->pendingRelease = true;
+		fwd->oldDest = abandoned;
+		fwd->pendingRelease = true;
 	}
 
-	SV_Redirect_SendSeqAdopt(st, st->sock, &st->curDest);
+	SV_Redirect_SendSeqAdopt(fwd, fwd->sock, &fwd->curDest);
 
-	st->firstInjectedSeq = st->seqToClient + 1;
-	SV_Redirect_SendReconnect(st, &cl->netchan.remote_address);
-	st->nextReconnect = realtime + REDIRECT_RECONNECT_RETRANSMIT_SECONDS;
-	st->reconnectDeadline = realtime + sv_redirect_timeout.value;
-	st->state = REDIRECT_AWAIT_RECONNECT;
+	fwd->firstInjectedSeq = fwd->seqToClient + 1;
+	SV_Redirect_SendReconnect(fwd, clientAddr);
+	fwd->nextReconnect = realtime + REDIRECT_RECONNECT_RETRANSMIT_SECONDS;
+	fwd->reconnectDeadline = realtime + sv_redirect_timeout.value;
+	fwd->state = REDIRECT_AWAIT_RECONNECT;
 
 	Con_Printf("sv_redirect: %s now redirected to %s (reconnect injected, forwarding)\n",
-		cl->name, NET_AdrToString(st->curDest));
+		name, NET_AdrToString(fwd->curDest));
 }
 
 // Starts (or, if already forwarding, re-points) this origin's single forward for the player to dest. Caller
 // has already validated dest against this server's whitelist.
-static bool SV_Redirect_StartOrRepoint(client_t *cl, redirect_client_t *st, const netadr_t *dest)
+static bool SV_Redirect_StartOrRepoint(redirect_forward_t *fwd, const char *name, const netadr_t *dest)
 {
-	if (st->connectPacketLen <= 0)
+	if (fwd->connectPacketLen <= 0)
 	{
-		Con_Printf("sv_redirect: %s has no stored connect packet; cannot redirect\n", cl->name);
+		Con_Printf("sv_redirect: %s has no stored connect packet; cannot redirect\n", name);
 		return false;
 	}
 
-	if (st->sock == REDIRECT_INVALID_SOCKET)
+	if (fwd->sock == REDIRECT_INVALID_SOCKET)
 	{
-		st->sock = SV_Redirect_OpenSocket();
-		if (st->sock == REDIRECT_INVALID_SOCKET)
+		fwd->sock = SV_Redirect_OpenSocket();
+		if (fwd->sock == REDIRECT_INVALID_SOCKET)
 		{
-			Con_Printf("sv_redirect: could not open a forward socket for %s\n", cl->name);
+			Con_Printf("sv_redirect: could not open a forward socket for %s\n", name);
 			return false;
 		}
 	}
 
-	st->penDest = *dest;
-	st->pending = REDIRECT_HS_CHALLENGE;
-	st->penDeadline = realtime + sv_redirect_timeout.value;
-	st->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
-	SV_Redirect_SendGetChallenge(st);
+	fwd->penDest = *dest;
+	fwd->pending = REDIRECT_HS_CHALLENGE;
+	fwd->penDeadline = realtime + sv_redirect_timeout.value;
+	fwd->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
+	SV_Redirect_SendGetChallenge(fwd);
 	return true;
 }
 
@@ -735,10 +789,14 @@ static void SV_Redirect_RequestForClient(client_t *cl, const netadr_t *dest, boo
 		return;
 	}
 
-	SV_Redirect_StartOrRepoint(cl, st, dest);
+	SV_Redirect_StartOrRepoint(&st->fwd, cl->name, dest);
 }
 
-static void SV_Redirect_HandlePendingDatagram(client_t *cl, redirect_client_t *st, unsigned char *data, int len)
+// Processes one connectionless datagram from the pending destination during a handshake carried on the single
+// forward socket. clientAddr/name/seed are threaded through to the handover (seed is the client's netchan on a
+// first hop, nullptr on a re-point or a relay session).
+static void SV_Redirect_HandlePendingDatagram(redirect_forward_t *fwd, const netadr_t *clientAddr,
+	const char *name, const netchan_t *seed, unsigned char *data, int len)
 {
 	if (*(uint32 *)data != 0xFFFFFFFF)
 		return; // netchan traffic from the pending destination is useless until the player switches over
@@ -746,7 +804,7 @@ static void SV_Redirect_HandlePendingDatagram(client_t *cl, redirect_client_t *s
 	const char *body = (const char *)(data + 4);
 	char c = body[0];
 
-	if (c == S2C_CHALLENGE && st->pending == REDIRECT_HS_CHALLENGE)
+	if (c == S2C_CHALLENGE && fwd->pending == REDIRECT_HS_CHALLENGE)
 	{
 		const char *p = body;
 		while (*p && *p != ' ')
@@ -754,26 +812,26 @@ static void SV_Redirect_HandlePendingDatagram(client_t *cl, redirect_client_t *s
 		while (*p == ' ')
 			p++;
 		int ci = 0;
-		while (*p && *p != ' ' && *p != '\n' && ci < (int)sizeof(st->penChallenge) - 1)
-			st->penChallenge[ci++] = *p++;
-		st->penChallenge[ci] = '\0';
+		while (*p && *p != ' ' && *p != '\n' && ci < (int)sizeof(fwd->penChallenge) - 1)
+			fwd->penChallenge[ci++] = *p++;
+		fwd->penChallenge[ci] = '\0';
 
-		st->pending = REDIRECT_HS_CONNECTING;
-		st->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
-		SV_Redirect_SendConnect(st);
+		fwd->pending = REDIRECT_HS_CONNECTING;
+		fwd->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
+		SV_Redirect_SendConnect(fwd);
 	}
-	else if (c == S2C_CONNECTION && st->pending == REDIRECT_HS_CONNECTING)
+	else if (c == S2C_CONNECTION && fwd->pending == REDIRECT_HS_CONNECTING)
 	{
-		SV_Redirect_BeginHandover(cl, st);
+		SV_Redirect_BeginHandover(fwd, clientAddr, name, seed);
 	}
 	else if (c == REDIRECT_S2C_REJECT || c == REDIRECT_S2C_BADPASSWORD)
 	{
-		SV_Redirect_AbortPending(st, "destination rejected the connection");
+		SV_Redirect_AbortPending(fwd, "destination rejected the connection");
 	}
 }
 
 // A destination asked this origin (via the forward socket) to re-point the player to a new destination.
-static void SV_Redirect_HandleRedirectBack(client_t *cl, redirect_client_t *st, const char *destStr)
+static void SV_Redirect_HandleRedirectBack(redirect_forward_t *fwd, const char *name, const char *destStr)
 {
 	netadr_t dest;
 	if (!NET_StringToAdr((char *)destStr, &dest))
@@ -782,17 +840,21 @@ static void SV_Redirect_HandleRedirectBack(client_t *cl, redirect_client_t *st, 
 	if (!SV_Redirect_ListMatch(g_redirectWhitelist, g_redirectWhitelistCount, &dest))
 	{
 		Con_Printf("sv_redirect: routed request to %s refused (not in this origin's whitelist); %s stays put\n",
-			NET_AdrToString(dest), cl->name);
+			NET_AdrToString(dest), name);
 		return;
 	}
 
-	Con_Printf("sv_redirect: routed request -> re-pointing %s to %s\n", cl->name, NET_AdrToString(dest));
-	SV_Redirect_StartOrRepoint(cl, st, &dest);
+	Con_Printf("sv_redirect: routed request -> re-pointing %s to %s\n", name, NET_AdrToString(dest));
+	SV_Redirect_StartOrRepoint(fwd, name, &dest);
 }
 
-static void SV_Redirect_PumpSocket(client_t *cl, redirect_client_t *st)
+// Drains the single forward socket: completes a pending handshake, relays destination->client datagrams, and
+// handles a destination's "redirectback" re-point request. clientAddr is the real client (where
+// destination->client packets go); seed is the client's netchan on a first-hop slot, nullptr otherwise.
+static void SV_Redirect_PumpSocket(redirect_forward_t *fwd, const netadr_t *clientAddr, const char *name,
+	const netchan_t *seed)
 {
-	if (st->sock == REDIRECT_INVALID_SOCKET)
+	if (fwd->sock == REDIRECT_INVALID_SOCKET)
 		return;
 
 	for (;;)
@@ -800,7 +862,7 @@ static void SV_Redirect_PumpSocket(client_t *cl, redirect_client_t *st)
 		unsigned char buf[MAX_UDP_PACKET];
 		struct sockaddr from;
 		socklen_t fromLen = sizeof(from);
-		int ret = recvfrom(st->sock, (char *)buf, sizeof(buf), 0, &from, &fromLen);
+		int ret = recvfrom(fwd->sock, (char *)buf, sizeof(buf), 0, &from, &fromLen);
 		if (ret <= 0)
 			break;
 
@@ -809,14 +871,14 @@ static void SV_Redirect_PumpSocket(client_t *cl, redirect_client_t *st)
 
 		bool connectionless = (ret >= 4 && *(uint32 *)buf == 0xFFFFFFFF);
 
-		if (st->pending != REDIRECT_HS_NONE && NET_CompareAdr(src, st->penDest))
+		if (fwd->pending != REDIRECT_HS_NONE && NET_CompareAdr(src, fwd->penDest))
 		{
 			if (connectionless)
-				SV_Redirect_HandlePendingDatagram(cl, st, buf, ret);
+				SV_Redirect_HandlePendingDatagram(fwd, clientAddr, name, seed, buf, ret);
 			continue;
 		}
 
-		if (st->state == REDIRECT_FORWARDING && NET_CompareAdr(src, st->curDest))
+		if (fwd->state == REDIRECT_FORWARDING && NET_CompareAdr(src, fwd->curDest))
 		{
 			if (connectionless)
 			{
@@ -831,7 +893,7 @@ static void SV_Redirect_PumpSocket(client_t *cl, redirect_client_t *st)
 					while (*d && *d != '\n' && *d != '\0' && k < (int)sizeof(destStr) - 1 && (d - body) < blen)
 						destStr[k++] = *d++;
 					destStr[k] = '\0';
-					SV_Redirect_HandleRedirectBack(cl, st, destStr);
+					SV_Redirect_HandleRedirectBack(fwd, name, destStr);
 				}
 				continue;
 			}
@@ -840,11 +902,11 @@ static void SV_Redirect_PumpSocket(client_t *cl, redirect_client_t *st)
 			if (ret >= REDIRECT_NETCHAN_HEADER_SIZE)
 			{
 				int seq = SV_Redirect_PeekSequence(buf);
-				if (seq > st->seqToClient)
-					st->seqToClient = seq;
-				st->reliableBitToClient = SV_Redirect_PeekReliableAckBit(buf);
+				if (seq > fwd->seqToClient)
+					fwd->seqToClient = seq;
+				fwd->reliableBitToClient = SV_Redirect_PeekReliableAckBit(buf);
 			}
-			netadr_t to = cl->netchan.remote_address;
+			netadr_t to = *clientAddr;
 			NET_SendPacket(NS_SERVER, ret, buf, to);
 		}
 	}
@@ -1172,6 +1234,9 @@ void SV_Redirect_RegisterCvars(void)
 	Cvar_RegisterVariable(&sv_redirect_whitelist);
 	Cvar_RegisterVariable(&sv_redirect_timeout);
 	Cvar_RegisterVariable(&sv_redirect_release);
+	Cvar_RegisterVariable(&sv_redirect_offload_anchor);
+	Cvar_RegisterVariable(&sv_redirect_max_sessions);
+	Cvar_RegisterVariable(&sv_redirect_session_timeout);
 }
 
 void SV_Redirect_RegisterCommands(void)
@@ -1180,16 +1245,158 @@ void SV_Redirect_RegisterCommands(void)
 	Cmd_AddCommand("sv_redirect_reload", SV_Redirect_Reload_f);
 
 	for (int i = 0; i < MAX_CLIENTS; i++)
-		g_redirect[i].sock = REDIRECT_INVALID_SOCKET;
+		g_redirect[i].fwd.sock = REDIRECT_INVALID_SOCKET;
+	for (int i = 0; i < REDIRECT_SESSION_POOL_MAX; i++)
+		g_redirectSessions[i].fwd.sock = REDIRECT_INVALID_SOCKET;
+}
+
+static void SV_Redirect_ResetForward(redirect_forward_t *fwd)
+{
+	SV_Redirect_CloseSocket(&fwd->sock);
+	Q_memset(fwd, 0, sizeof(*fwd));
+	fwd->sock = REDIRECT_INVALID_SOCKET;
+	fwd->state = REDIRECT_IDLE;
+	fwd->pending = REDIRECT_HS_NONE;
 }
 
 static void SV_Redirect_ResetSlot(redirect_client_t *st)
 {
-	SV_Redirect_CloseSocket(&st->sock);
-	Q_memset(st, 0, sizeof(*st));
-	st->sock = REDIRECT_INVALID_SOCKET;
-	st->state = REDIRECT_IDLE;
-	st->pending = REDIRECT_HS_NONE;
+	SV_Redirect_ResetForward(&st->fwd);
+	st->adoptedIn = false;
+	Q_memset(&st->originControl, 0, sizeof(st->originControl));
+	st->menuOpen = false;
+	st->menuPage = 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Relay sessions: the forward for a player the origin has offloaded off its player array (no client_t)
+// ---------------------------------------------------------------------------------------------------------
+
+static void SV_Redirect_ResetSession(redirect_session_t *se)
+{
+	SV_Redirect_ResetForward(&se->fwd);
+	se->inUse = false;
+	Q_memset(&se->clientAddr, 0, sizeof(se->clientAddr));
+	se->name[0] = '\0';
+	se->lastActivity = 0.0;
+}
+
+static redirect_session_t *SV_Redirect_FindSessionByClient(const netadr_t *from)
+{
+	for (int i = 0; i < REDIRECT_SESSION_POOL_MAX; i++)
+	{
+		redirect_session_t *se = &g_redirectSessions[i];
+		if (se->inUse && SV_Redirect_SameAdr(se->clientAddr, *from))
+			return se;
+	}
+	return nullptr;
+}
+
+static redirect_session_t *SV_Redirect_AllocSession(void)
+{
+	int limit = SV_Redirect_SessionLimit();
+	for (int i = 0; i < limit; i++)
+	{
+		if (!g_redirectSessions[i].inUse)
+			return &g_redirectSessions[i];
+	}
+	return nullptr;
+}
+
+// Tears a relay session down: releases the destination(s) it still holds, closes the forward socket, and
+// returns the pool entry. The real client is assumed gone (vanished-timeout) or reconnecting; nothing is sent
+// to it.
+static void SV_Redirect_FreeSession(redirect_session_t *se)
+{
+	if (se->fwd.state == REDIRECT_FORWARDING || se->fwd.state == REDIRECT_AWAIT_RECONNECT)
+		SV_Redirect_SendRelease(&se->fwd, &se->fwd.curDest);
+	if (se->fwd.pendingRelease)
+		SV_Redirect_SendRelease(&se->fwd, &se->fwd.oldDest);
+	SV_Redirect_ResetSession(se);
+}
+
+// Migrates a confirmed-handover forward out of the origin's client_t slot into a standalone relay session,
+// then frees the client_t slot WITHOUT closing the forward socket or disconnecting the player. Returns true on
+// success; on a full session pool it returns false and the caller keeps the forward anchored in the slot.
+static bool SV_Redirect_Offload(client_t *cl)
+{
+	redirect_client_t *st = &g_redirect[SV_Redirect_SlotOf(cl)];
+
+	redirect_session_t *se = SV_Redirect_AllocSession();
+	if (!se)
+	{
+		Con_Printf("sv_redirect: relay-session pool full (sv_redirect_max_sessions %d); %s stays anchored on this slot\n",
+			SV_Redirect_SessionLimit(), cl->name);
+		return false;
+	}
+
+	// Move the whole forward (socket, tracker, stored connect packet, destinations) into the session.
+	se->fwd = st->fwd;
+	se->clientAddr = cl->netchan.remote_address;
+	Q_strncpy(se->name, cl->name, sizeof(se->name) - 1);
+	se->name[sizeof(se->name) - 1] = '\0';
+	se->lastActivity = realtime;
+	se->inUse = true;
+
+	// Neutralise the slot's forward so the upcoming client_t teardown (SV_Redirect_ClientCleanup) does not
+	// close the now-session-owned socket nor release the destination the session is actively relaying to.
+	st->fwd.sock = REDIRECT_INVALID_SOCKET;
+	st->fwd.state = REDIRECT_IDLE;
+	st->fwd.pending = REDIRECT_HS_NONE;
+	st->fwd.pendingRelease = false;
+
+	Con_Printf("sv_redirect: offloaded %s to a relay session; origin slot %d freed, still relaying to %s\n",
+		se->name, SV_Redirect_SlotOf(cl), NET_AdrToString(se->fwd.curDest));
+
+	SV_Redirect_FreeClientSlot(cl);
+	return true;
+}
+
+// Shared inbound forwarder core: advances the AWAIT_RECONNECT->FORWARDING confirmation and relays one client
+// datagram to the current destination. Returns true when the datagram was consumed (true for every datagram
+// while AWAIT/FORWARDING). *confirmed is set true exactly on the AWAIT_RECONNECT->FORWARDING edge so a caller
+// on a client slot can react (offload the anchor).
+static bool SV_Redirect_ForwardInbound(redirect_forward_t *fwd, unsigned char *data, int cursize, bool *confirmed)
+{
+	if (confirmed)
+		*confirmed = false;
+
+	if (fwd->state == REDIRECT_AWAIT_RECONNECT)
+	{
+		if (*(uint32 *)data == 0xFFFFFFFF || cursize < REDIRECT_NETCHAN_HEADER_SIZE)
+			return true; // drop; the player has not come back on the new server yet
+
+		int ack = SV_Redirect_PeekAck(data);
+		if (ack < fwd->firstInjectedSeq)
+			return true; // still addressing the origin from before the reconnect; drop
+
+		fwd->state = REDIRECT_FORWARDING;
+
+		// The client has demonstrably moved onto the new destination (it is acking our reconnect injection).
+		// Only now is it safe to free the slot on the destination we re-pointed away from.
+		if (fwd->pendingRelease)
+		{
+			SV_Redirect_SendRelease(fwd, &fwd->oldDest);
+			fwd->pendingRelease = false;
+		}
+
+		if (confirmed)
+			*confirmed = true;
+	}
+
+	if (fwd->state != REDIRECT_FORWARDING)
+		return false;
+
+	if (cursize >= REDIRECT_NETCHAN_HEADER_SIZE && *(uint32 *)data != 0xFFFFFFFF)
+	{
+		int seq = SV_Redirect_PeekSequence(data);
+		if (seq > fwd->clientSeq)
+			fwd->clientSeq = seq;
+		fwd->clientReliableAck = SV_Redirect_PeekReliableAckBit(data);
+	}
+
+	SV_Redirect_SendToDest(fwd->sock, &fwd->curDest, data, cursize);
+	return true;
 }
 
 void SV_Redirect_StashConnectPacket(void)
@@ -1225,8 +1432,8 @@ void SV_Redirect_CaptureConnect(client_t *cl)
 	// first connect. Without a valid snapshot the slot keeps connectPacketLen 0 (not redirectable).
 	if (g_stashedConnectPacketLen > 0)
 	{
-		Q_memcpy(st->connectPacket, g_stashedConnectPacket, g_stashedConnectPacketLen);
-		st->connectPacketLen = g_stashedConnectPacketLen;
+		Q_memcpy(st->fwd.connectPacket, g_stashedConnectPacket, g_stashedConnectPacketLen);
+		st->fwd.connectPacketLen = g_stashedConnectPacketLen;
 	}
 }
 
@@ -1268,7 +1475,7 @@ bool SV_Redirect_IsForwarding(const client_t *cl)
 		return false;
 
 	const redirect_client_t *st = &g_redirect[SV_Redirect_SlotOf(cl)];
-	return st->state == REDIRECT_AWAIT_RECONNECT || st->state == REDIRECT_FORWARDING;
+	return st->fwd.state == REDIRECT_AWAIT_RECONNECT || st->fwd.state == REDIRECT_FORWARDING;
 }
 
 void SV_Redirect_ClientCleanup(const client_t *cl)
@@ -1277,60 +1484,128 @@ void SV_Redirect_ClientCleanup(const client_t *cl)
 
 	// The origin is tearing down this player's forward (disconnect, or a handover that never completed): free
 	// the slot(s) we still hold on destination servers before the socket closes, so they do not linger until
-	// their own sv_timeout. The real client is gone or being dropped here, so nothing is disturbed.
-	if (st->state == REDIRECT_FORWARDING || st->state == REDIRECT_AWAIT_RECONNECT)
-		SV_Redirect_SendRelease(st, &st->curDest);
-	if (st->pendingRelease)
-		SV_Redirect_SendRelease(st, &st->oldDest);
+	// their own sv_timeout. The real client is gone or being dropped here, so nothing is disturbed. Note: an
+	// offload has already neutralised this slot's forward (socket moved to a relay session, state IDLE), so
+	// freeing the client_t after an offload runs through here as a harmless reset.
+	if (st->fwd.state == REDIRECT_FORWARDING || st->fwd.state == REDIRECT_AWAIT_RECONNECT)
+		SV_Redirect_SendRelease(&st->fwd, &st->fwd.curDest);
+	if (st->fwd.pendingRelease)
+		SV_Redirect_SendRelease(&st->fwd, &st->fwd.oldDest);
 
 	SV_Redirect_ResetSlot(st);
 }
 
 // From SV_ReadPackets for a client packet whose address matched this slot. Returns true when consumed by the
-// forwarder (the caller then skips Netchan_Process).
+// forwarder (the caller then skips Netchan_Process). On the confirmed-handover edge, with anchor offload on,
+// the player is migrated to a relay session and this client_t slot is freed before returning.
 bool SV_Redirect_FilterClientPacket(client_t *cl)
 {
 	if (!SV_Redirect_Enabled())
 		return false;
 
 	redirect_client_t *st = &g_redirect[SV_Redirect_SlotOf(cl)];
+	if (st->fwd.state != REDIRECT_AWAIT_RECONNECT && st->fwd.state != REDIRECT_FORWARDING)
+		return false;
 
-	if (st->state == REDIRECT_AWAIT_RECONNECT)
-	{
-		if (*(uint32 *)net_message.data == 0xFFFFFFFF || net_message.cursize < REDIRECT_NETCHAN_HEADER_SIZE)
-			return true; // drop; the player has not come back on the new server yet
-
-		int ack = SV_Redirect_PeekAck(net_message.data);
-		if (ack < st->firstInjectedSeq)
-			return true; // still addressing the origin from before the reconnect; drop
-
-		st->state = REDIRECT_FORWARDING;
-
-		// The client has demonstrably moved onto the new destination (it is acking our reconnect injection).
-		// Only now is it safe to free the slot on the destination we re-pointed away from.
-		if (st->pendingRelease)
-		{
-			SV_Redirect_SendRelease(st, &st->oldDest);
-			st->pendingRelease = false;
-		}
-	}
-
-	if (st->state != REDIRECT_FORWARDING)
+	bool confirmed = false;
+	if (!SV_Redirect_ForwardInbound(&st->fwd, net_message.data, net_message.cursize, &confirmed))
 		return false;
 
 	// Keep the slot alive: forwarding bypasses Netchan_Process, so without this SV_CheckTimeouts would drop
-	// the player (and free the slot, ending the forward) after sv_timeout while they are actively playing.
+	// the player (and free the slot, ending the forward) after sv_timeout while they are actively playing. When
+	// we are about to offload the anchor the slot is freed anyway, so this is a harmless no-op in that case.
 	cl->netchan.last_received = (float)realtime;
 
-	if (net_message.cursize >= REDIRECT_NETCHAN_HEADER_SIZE && *(uint32 *)net_message.data != 0xFFFFFFFF)
+	// The handover is now confirmed: stop consuming a playable origin slot by moving the forward into a relay
+	// session and freeing the client_t. Best-effort -- a full session pool leaves the player anchored here.
+	if (confirmed && SV_Redirect_OffloadEnabled())
+		SV_Redirect_Offload(cl);
+
+	return true;
+}
+
+// Services one relay session's forward: pending handshake, destination->client relay, re-point handshake
+// deadlines and the AWAIT/reconnect retransmit. seed is nullptr (a session has no client_t netchan to seed
+// from); a re-point reuses the session's live tracker.
+static void SV_Redirect_RunSessionFrame(redirect_session_t *se)
+{
+	redirect_forward_t *fwd = &se->fwd;
+
+	SV_Redirect_PumpSocket(fwd, &se->clientAddr, se->name, nullptr);
+
+	if (fwd->pending != REDIRECT_HS_NONE)
 	{
-		int seq = SV_Redirect_PeekSequence(net_message.data);
-		if (seq > st->clientSeq)
-			st->clientSeq = seq;
-		st->clientReliableAck = SV_Redirect_PeekReliableAckBit(net_message.data);
+		if (realtime >= fwd->penDeadline)
+			SV_Redirect_AbortPending(fwd, "destination did not complete the handshake in time");
+		else if (realtime >= fwd->penNextRetransmit)
+		{
+			if (fwd->pending == REDIRECT_HS_CHALLENGE)
+				SV_Redirect_SendGetChallenge(fwd);
+			else
+				SV_Redirect_SendConnect(fwd);
+			fwd->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
+		}
 	}
 
-	SV_Redirect_SendToDest(st->sock, &st->curDest, net_message.data, net_message.cursize);
+	if (fwd->state == REDIRECT_AWAIT_RECONNECT)
+	{
+		if (realtime >= fwd->reconnectDeadline)
+		{
+			// A re-point the client never completed. There is no client_t to drop (and the player is still live
+			// on the destination we were re-pointing away from), so revert to that destination and resume
+			// relaying rather than tearing the session down and stranding a playing client.
+			if (fwd->pendingRelease)
+			{
+				Con_Printf("sv_redirect: %s did not complete the re-point to %s; reverting to %s\n",
+					se->name, NET_AdrToString(fwd->curDest), NET_AdrToString(fwd->oldDest));
+				fwd->curDest = fwd->oldDest;
+				fwd->pendingRelease = false;
+			}
+			else
+			{
+				Con_Printf("sv_redirect: %s did not complete the re-point to %s; resuming relay\n",
+					se->name, NET_AdrToString(fwd->curDest));
+			}
+			fwd->state = REDIRECT_FORWARDING;
+		}
+		else if (realtime >= fwd->nextReconnect)
+		{
+			SV_Redirect_SendReconnect(fwd, &se->clientAddr);
+			fwd->nextReconnect = realtime + REDIRECT_RECONNECT_RETRANSMIT_SECONDS;
+		}
+	}
+
+	// Vanished-client timeout: if the real client has stopped sending entirely, the session is dead weight.
+	// Free it (releasing the current destination) so the destination slot and the forward socket are reclaimed.
+	if (se->inUse && realtime - se->lastActivity > sv_redirect_session_timeout.value)
+	{
+		Con_Printf("sv_redirect: relay session for %s timed out (no client traffic for %.0fs); tearing down\n",
+			se->name, sv_redirect_session_timeout.value);
+		SV_Redirect_FreeSession(se);
+	}
+}
+
+bool SV_Redirect_FilterSessionPacket(const netadr_t *from, unsigned char *data, int len)
+{
+	if (!SV_Redirect_Enabled())
+		return false;
+
+	redirect_session_t *se = SV_Redirect_FindSessionByClient(from);
+	if (!se)
+		return false;
+
+	// A connectionless datagram from a relay session's client means the real client is re-establishing a direct
+	// connection to this origin (it left the destination): drop the session and let normal handling proceed.
+	if (len >= 4 && *(uint32 *)data == 0xFFFFFFFF)
+	{
+		Con_Printf("sv_redirect: %s is reconnecting directly to the origin; dropping its relay session\n", se->name);
+		SV_Redirect_FreeSession(se);
+		return false;
+	}
+
+	se->lastActivity = realtime;
+	bool confirmed = false;
+	SV_Redirect_ForwardInbound(&se->fwd, data, len, &confirmed);
 	return true;
 }
 
@@ -1343,38 +1618,46 @@ void SV_Redirect_RunFrame(void)
 	{
 		client_t *cl = &g_psvs.clients[i];
 		redirect_client_t *st = &g_redirect[i];
+		redirect_forward_t *fwd = &st->fwd;
 
-		if (st->pending == REDIRECT_HS_NONE && st->state == REDIRECT_IDLE)
+		if (fwd->pending == REDIRECT_HS_NONE && fwd->state == REDIRECT_IDLE)
 			continue;
 
-		SV_Redirect_PumpSocket(cl, st);
+		SV_Redirect_PumpSocket(fwd, &cl->netchan.remote_address, cl->name, &cl->netchan);
 
-		if (st->pending != REDIRECT_HS_NONE)
+		if (fwd->pending != REDIRECT_HS_NONE)
 		{
-			if (realtime >= st->penDeadline)
-				SV_Redirect_AbortPending(st, "destination did not complete the handshake in time");
-			else if (realtime >= st->penNextRetransmit)
+			if (realtime >= fwd->penDeadline)
+				SV_Redirect_AbortPending(fwd, "destination did not complete the handshake in time");
+			else if (realtime >= fwd->penNextRetransmit)
 			{
-				if (st->pending == REDIRECT_HS_CHALLENGE)
-					SV_Redirect_SendGetChallenge(st);
+				if (fwd->pending == REDIRECT_HS_CHALLENGE)
+					SV_Redirect_SendGetChallenge(fwd);
 				else
-					SV_Redirect_SendConnect(st);
-				st->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
+					SV_Redirect_SendConnect(fwd);
+				fwd->penNextRetransmit = realtime + REDIRECT_HANDSHAKE_RETRANSMIT_SECONDS;
 			}
 		}
 
-		if (st->state == REDIRECT_AWAIT_RECONNECT)
+		if (fwd->state == REDIRECT_AWAIT_RECONNECT)
 		{
-			if (realtime >= st->reconnectDeadline)
+			if (realtime >= fwd->reconnectDeadline)
 			{
-				Con_Printf("sv_redirect: %s never came back on %s; dropping\n", cl->name, NET_AdrToString(st->curDest));
+				Con_Printf("sv_redirect: %s never came back on %s; dropping\n", cl->name, NET_AdrToString(fwd->curDest));
 				SV_DropClient(cl, FALSE, "Redirect failed: client did not reconnect");
 			}
-			else if (realtime >= st->nextReconnect)
+			else if (realtime >= fwd->nextReconnect)
 			{
-				SV_Redirect_SendReconnect(st, &cl->netchan.remote_address);
-				st->nextReconnect = realtime + REDIRECT_RECONNECT_RETRANSMIT_SECONDS;
+				SV_Redirect_SendReconnect(fwd, &cl->netchan.remote_address);
+				fwd->nextReconnect = realtime + REDIRECT_RECONNECT_RETRANSMIT_SECONDS;
 			}
 		}
+	}
+
+	for (int i = 0; i < REDIRECT_SESSION_POOL_MAX; i++)
+	{
+		redirect_session_t *se = &g_redirectSessions[i];
+		if (se->inUse)
+			SV_Redirect_RunSessionFrame(se);
 	}
 }

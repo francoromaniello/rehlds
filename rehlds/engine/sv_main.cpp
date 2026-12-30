@@ -4032,6 +4032,12 @@ void SV_ReadPackets(void)
 		if (!pass)
 			continue;
 
+		// An offloaded forwarded-away player no longer owns a client_t: route its datagram to the relay session
+		// before the connectionless/new-connection dispatch below. No-op unless sv_redirect_enable is 1 and the
+		// source matches a live relay session.
+		if (SV_Redirect_FilterSessionPacket(&net_from, net_message.data, net_message.cursize))
+			continue;
+
 		if (*(uint32 *)net_message.data == 0xFFFFFFFF)
 		{
 			// Connectionless packet

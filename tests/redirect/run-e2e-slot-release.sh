@@ -17,6 +17,10 @@
 # Gated by sv_redirect_release (default 1). Run with RELEASE=0 to watch the old timeout-only behaviour (the
 # left-behind slots then stay occupied) -- useful as a before/after contrast.
 #
+# This test runs with sv_redirect_offload_anchor 0: it asserts the ORIGIN anchor behaviour (A keeps exactly
+# one playable slot for the whole session). The anchor-offload behaviour (origin frees that slot too) is
+# proven separately by run-e2e-anchor-offload.sh.
+#
 # Usage: tests/redirect/run-e2e-slot-release.sh   (override anything via the environment)
 
 set -euo pipefail
@@ -74,6 +78,7 @@ start_server() {
 	( cd "$HLDS_DIR"; exec env HOME="$HLDS_HOME" ./hlds_run \
 		-game "$HLDS_GAME" -norestart +ip "$BIND_IP" -port "$port" +sv_lan 1 +sv_timeout "$SV_TIMEOUT" \
 		+sv_redirect_enable 1 +sv_redirect_timeout "$REDIRECT_TIMEOUT" +sv_redirect_release "$RELEASE" \
+		+sv_redirect_offload_anchor 0 \
 		+sv_redirect_whitelist "redirect_targets_$name.txt" \
 		+hostname "mesh-$name" +map "$map" +maxplayers "$MAXPLAYERS" -nomaster -insecure \
 		<>"$fifo" >"$RUN_DIR/server-$name.log" 2>&1 ) &
