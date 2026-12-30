@@ -851,7 +851,11 @@ static void SV_Redirect_ShowMenu(client_t *cl)
 		if (idx >= total)
 			break;
 		keys |= (1 << i); // key (i+1)
-		len += Q_snprintf(text + len, sizeof(text) - len, "%d. %s\n", i + 1, options[idx]->name);
+		// Show the destination address (ip:port), not the friendly name: operators asked players to see
+		// exactly where a choice sends them. The name column still curates which entries are menu options.
+		netadr_t adr;
+		SV_Redirect_EntryToAdr(options[idx], &adr);
+		len += Q_snprintf(text + len, sizeof(text) - len, "%d. %s\n", i + 1, NET_AdrToString(adr));
 	}
 
 	bool hasNext = (st->menuPage + 1) < pages;
@@ -900,7 +904,7 @@ static bool SV_Redirect_MenuSelect(client_t *cl, int slot)
 			netadr_t dest;
 			SV_Redirect_EntryToAdr(options[idx], &dest);
 			host_client = cl;
-			SV_ClientPrintf("Redirecting you to %s...\n", options[idx]->name);
+			SV_ClientPrintf("Redirecting you to %s...\n", NET_AdrToString(dest));
 			SV_Redirect_RequestForClient(cl, &dest, false);
 			return true;
 		}
