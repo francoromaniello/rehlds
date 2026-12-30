@@ -1,3 +1,42 @@
+## About this branch (Seamless player redirect)
+
+This thing is vibe-coded like absolute shit. The main goal is to answer one question I've had: can I "redirect" a Steam client from one server to another?
+
+Under the hood, Server A maintains the connection and forwards everything to Server B, while simulating a changelevel on the player, along with several other things happening behind the scenes to make the redirect work.
+
+In theory, it works. In my particular case, it added around 10ms of ping. However, it's nowhere near production-ready; this is just a proof of concept.
+
+It also gives me a chance to compare the coding capabilities of Claude (Opus, Fable) against local agents (Qwen 4.0) when working with C++ codebases.
+
+#### ;Enjoy
+
+
+This fork/branch can move an already-connected CS 1.6 / Half-Life client from one server
+to another **seamlessly** (like a `changelevel`: no reconnect prompt, nothing
+installed on the client), driven by the server, with no external relay. It works
+under the default `cl_filterstuffcmd 1`, same-host or cross-host, when **both**
+servers run this fork. It is **off by default** (`sv_redirect_enable 0` = stock
+behaviour).
+
+Quick start (in `server.cfg`):
+
+```
+sv_redirect_enable 1
+sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
+sv_redirect_timeout 10
+```
+
+- Players: type `/server` in chat to pick a destination from a menu.
+- Operators: `sv_redirect <#userid | name | all> <ip:port>` on the console;
+  `sv_redirect_reload` to re-read the list.
+
+Full documentation -- operator guide, cvars/commands, protocol mechanics,
+one-connection/multi-hop and map-change behaviour, technical findings, the
+stoppers we hit, the 4-server example deploy, and the tests -- is in
+**[docs/REDIRECT.md](docs/REDIRECT.md)**.
+
+
+
 # ReHLDS [![C/C++ CI](https://github.com/rehlds/ReHLDS/actions/workflows/build.yml/badge.svg)](https://github.com/rehlds/ReHLDS/actions/workflows/build.yml) [![GitHub release (by tag)](https://img.shields.io/github/downloads/rehlds/ReHLDS/latest/total)](https://github.com/rehlds/ReHLDS/releases/latest) ![GitHub all releases](https://img.shields.io/github/downloads/rehlds/ReHLDS/total) [![Percentage of issues still open](http://isitmaintained.com/badge/open/rehlds/ReHLDS.svg)](http://isitmaintained.com/project/rehlds/ReHLDS "Percentage of issues still open") [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://www.gnu.org/licenses/gpl-3.0)  [![CII Best Practices](https://bestpractices.dev/projects/10929/badge)](https://www.bestpractices.dev/en/projects/10929) <img align="right" src="https://user-images.githubusercontent.com/5860435/111066129-040e5e00-84f0-11eb-9e1f-7a7e8611da2b.png" alt="ReHLDS" />
 Reverse-engineered (and bugfixed) HLDS
 
@@ -22,32 +61,6 @@ You can try playing on one of many servers that are using ReHLDS: [Game Tracker]
 <li>Provide more stable (than official) version of Half-Life dedicated server with extended API for mods and plugins</li>
 <li>Performance optimizations (use of SSE for vector math for example) is another goal for the future</li>
 </ul>
-
-## Seamless player redirect (this fork)
-
-This fork can move an already-connected CS 1.6 / Half-Life client from one server
-to another **seamlessly** (like a `changelevel`: no reconnect prompt, nothing
-installed on the client), driven by the server, with no external relay. It works
-under the default `cl_filterstuffcmd 1`, same-host or cross-host, when **both**
-servers run this fork. It is **off by default** (`sv_redirect_enable 0` = stock
-behaviour).
-
-Quick start (in `server.cfg`):
-
-```
-sv_redirect_enable 1
-sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
-sv_redirect_timeout 10
-```
-
-- Players: type `/server` in chat to pick a destination from a menu.
-- Operators: `sv_redirect <#userid | name | all> <ip:port>` on the console;
-  `sv_redirect_reload` to re-read the list.
-
-Full documentation -- operator guide, cvars/commands, protocol mechanics,
-one-connection/multi-hop and map-change behaviour, technical findings, the
-stoppers we hit, the 4-server example deploy, and the tests -- is in
-**[docs/REDIRECT.md](docs/REDIRECT.md)**.
 
 ## 🛠 License
 
