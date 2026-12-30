@@ -43,6 +43,7 @@
 extern cvar_t sv_redirect_enable;
 extern cvar_t sv_redirect_whitelist;
 extern cvar_t sv_redirect_timeout;
+extern cvar_t sv_redirect_release;
 
 const int REDIRECT_IP_OCTETS = 4;
 const int REDIRECT_NAME_MAX = 48;
@@ -81,6 +82,7 @@ void SV_Redirect_LoadWhitelist(void);               // from SV_ActivateServer (o
 void SV_Redirect_StashConnectPacket(void);          // from the top of SV_ConnectClient, snapshots net_message
 void SV_Redirect_CaptureConnect(client_t *cl);      // from SV_ConnectClient, stores the snapshot into the slot
 void SV_Redirect_MarkAdopted(client_t *cl, const netadr_t *originControl); // from SV_SeqAdopt, on the destination
+void SV_Redirect_HandleReleaseCommand(const netadr_t *from); // from SV_ConnectionlessPacket, on the destination being abandoned
 void SV_Redirect_RunFrame(void);                    // from SV_Frame, after SV_ReadPackets
 bool SV_Redirect_FilterClientPacket(client_t *cl);  // from SV_ReadPackets; true when the packet was forwarded
 bool SV_Redirect_IsForwarding(const client_t *cl);  // true only on the player's real origin while it forwards them

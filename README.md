@@ -57,11 +57,17 @@ Quick start (in `server.cfg`):
 sv_redirect_enable 1
 sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
 sv_redirect_timeout 10
+sv_redirect_release 1                           // free the left-behind slot at once (default on)
 ```
 
 - Players: type `/server` in chat to pick a destination from a menu.
 - Operators: `sv_redirect <#userid | name | all> <ip:port>` on the console;
   `sv_redirect_reload` to re-read the list.
+- Multi-hop frees as it goes: the client always stays anchored to its origin,
+  which relays to the current destination; `sv_redirect_release 1` (default)
+  drops the slot on each server the player leaves within ~1 s instead of waiting
+  for that server's `sv_timeout`, so one player no longer pins a slot on every
+  server it passed through.
 
 Full documentation -- operator guide, cvars/commands, protocol mechanics,
 one-connection/multi-hop and map-change behaviour, technical findings, the

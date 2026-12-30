@@ -3785,8 +3785,8 @@ void SV_SeqAdopt(void)
 		// requested here (operator or /server) is routed back to that origin instead of opening a second
 		// forward connection.
 		SV_Redirect_MarkAdopted(cl, &net_from);
-		Con_Printf("seqadopt: slot %d adopted in=%d out=%d ir=%d rs=%d\n",
-			i, incomingSequence, outgoingSequence, incomingReliable, reliable);
+		Con_Printf("seqadopt: slot %d adopted from %s in=%d out=%d ir=%d rs=%d\n",
+			i, NET_AdrToString(net_from), incomingSequence, outgoingSequence, incomingReliable, reliable);
 		return;
 	}
 }
@@ -3808,6 +3808,15 @@ void SV_ConnectionlessPacket(void)
 	if (!Q_strcmp(c, "seqadopt"))
 	{
 		SV_SeqAdopt();
+		return;
+	}
+
+	// A player's real origin asking this server to release a slot it forwarded in and is now abandoning. Like
+	// "seqadopt", dispatched before the single-byte query block below so the leading 'r' is not mistaken for a
+	// connectionless query opcode.
+	if (!Q_strcmp(c, "redirect_release"))
+	{
+		SV_Redirect_HandleReleaseCommand(&net_from);
 		return;
 	}
 

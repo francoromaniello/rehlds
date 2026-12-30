@@ -49,6 +49,9 @@ const redirect_socket_t REDIRECT_INVALID_SOCKET = -1;
 cvar_t sv_redirect_enable = { "sv_redirect_enable", "0", 0, 0.0f, nullptr };
 cvar_t sv_redirect_whitelist = { "sv_redirect_whitelist", "redirect_targets.txt", 0, 0.0f, nullptr };
 cvar_t sv_redirect_timeout = { "sv_redirect_timeout", "10", 0, 0.0f, nullptr };
+// Proactively free the slot a player leaves behind on a destination (on a re-point or an origin teardown)
+// instead of waiting for that server's sv_timeout. Default on; set to 0 to fall back to timeout-only release.
+cvar_t sv_redirect_release = { "sv_redirect_release", "1", 0, 0.0f, nullptr };
 
 const int REDIRECT_MAX_WHITELIST_ENTRIES = 256;
 // How far above the sequence the client last received the destination's adopted outgoing_sequence starts,
@@ -70,6 +73,11 @@ const char REDIRECT_S2C_BADPASSWORD = '8';
 // Control message a destination sends back to a player's real origin to ask it to re-point its single
 // forward (keeps one connection per player and avoids chaining). Format: "redirectback <ip:port>".
 const char *REDIRECT_BACK_COMMAND = "redirectback ";
+// Control message the origin sends from a player's forward socket to a destination it is abandoning, so that
+// destination drops the now-orphaned adopted slot immediately instead of waiting for its own sv_timeout. No
+// argument: the destination identifies the player by the forward socket address (one socket per player).
+const char *REDIRECT_RELEASE_COMMAND = "redirect_release";
+const char *REDIRECT_RELEASE_REASON = "Redirected to another server";
 const char *REDIRECT_SAY_PREFIX = "/server";
 
 // GoldSrc "ShowMenu" interactive menu (the AMXModX-style user message the retail client renders with no mod).
@@ -110,6 +118,12 @@ struct redirect_client_t
 	redirect_socket_t sock; // the one and only forward socket for this player (INV when none)
 	netadr_t curDest;       // the destination currently serving the player
 
+	// A destination abandoned on a re-point, held until the client is confirmed on the new destination, then
+	// released with REDIRECT_RELEASE_COMMAND (keeps the switch seamless: we never drop the old slot before the
+	// client has moved off it).
+	netadr_t oldDest;
+	bool pendingRelease;
+
 	redirect_hs_t pending;  // a handshake to a (new) destination, carried on the same `sock`
 	netadr_t penDest;
 	char penChallenge[64];
@@ -149,6 +163,14 @@ static bool SV_Redirect_Enabled(void)
 static int SV_Redirect_SlotOf(const client_t *cl)
 {
 	return (int)(cl - g_psvs.clients);
+}
+
+// NET_CompareAdr takes non-const references; wrap it so const addresses (and the common "is this address
+// set" check) read cleanly at the call sites.
+static bool SV_Redirect_SameAdr(const netadr_t &a, const netadr_t &b)
+{
+	netadr_t lhs = a, rhs = b;
+	return NET_CompareAdr(lhs, rhs) != 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -482,6 +504,21 @@ static void SV_Redirect_SendToDest(redirect_socket_t s, const netadr_t *dest, co
 	sendto(s, (const char *)data, len, 0, &to, sizeof(to));
 }
 
+// Tells a destination we are abandoning to drop the player's now-orphaned slot right away. Sent from the
+// player's forward socket so the destination sees it coming from exactly the peer address it adopted, which
+// is how it matches the slot (see SV_Redirect_HandleReleaseCommand). Best-effort, connectionless; it never
+// touches the real client and the origin keeps relaying the client to its current destination unaffected.
+static void SV_Redirect_SendRelease(redirect_client_t *st, const netadr_t *dest)
+{
+	if (sv_redirect_release.value == 0.0f || st->sock == REDIRECT_INVALID_SOCKET || dest->type != NA_IP)
+		return;
+
+	char msg[64];
+	int n = Q_snprintf(msg, sizeof(msg), "\xFF\xFF\xFF\xFF%s\n", REDIRECT_RELEASE_COMMAND);
+	SV_Redirect_SendToDest(st->sock, dest, msg, n);
+	Con_Printf("sv_redirect: released abandoned destination %s\n", NET_AdrToString(*dest));
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Netchan header peeking and hand-built packets
 // ---------------------------------------------------------------------------------------------------------
@@ -607,6 +644,13 @@ static void SV_Redirect_AbortPending(redirect_client_t *st, const char *reason)
 // on the first hop (the player is still a local client), or keeps the already-live tracker on a re-point.
 static void SV_Redirect_BeginHandover(client_t *cl, redirect_client_t *st)
 {
+	// A re-point abandons the destination currently (or about to be) serving the player. Hold it so it can be
+	// released once the client is confirmed on the new destination; releasing it before then could strand a
+	// player mid-switch. The IDLE first hop has no previous destination to abandon.
+	bool abandoning = (st->state == REDIRECT_FORWARDING || st->state == REDIRECT_AWAIT_RECONNECT) &&
+	                  !SV_Redirect_SameAdr(st->curDest, st->penDest);
+	netadr_t abandoned = st->curDest;
+
 	if (st->state == REDIRECT_IDLE)
 	{
 		st->clientSeq = cl->netchan.incoming_sequence;
@@ -618,6 +662,19 @@ static void SV_Redirect_BeginHandover(client_t *cl, redirect_client_t *st)
 	// Re-point this player's single forward to the new destination (A->C directly, never a chain).
 	st->curDest = st->penDest;
 	st->pending = REDIRECT_HS_NONE;
+
+	if (abandoning)
+	{
+		// If an earlier hop left a destination still awaiting release, free it now: the client is certainly no
+		// longer on it. Never free the one we are re-pointing to, nor re-send for the same address.
+		if (st->pendingRelease &&
+		    !SV_Redirect_SameAdr(st->oldDest, abandoned) &&
+		    !SV_Redirect_SameAdr(st->oldDest, st->curDest))
+			SV_Redirect_SendRelease(st, &st->oldDest);
+
+		st->oldDest = abandoned;
+		st->pendingRelease = true;
+	}
 
 	SV_Redirect_SendSeqAdopt(st, st->sock, &st->curDest);
 
@@ -1114,6 +1171,7 @@ void SV_Redirect_RegisterCvars(void)
 	Cvar_RegisterVariable(&sv_redirect_enable);
 	Cvar_RegisterVariable(&sv_redirect_whitelist);
 	Cvar_RegisterVariable(&sv_redirect_timeout);
+	Cvar_RegisterVariable(&sv_redirect_release);
 }
 
 void SV_Redirect_RegisterCommands(void)
@@ -1179,6 +1237,31 @@ void SV_Redirect_MarkAdopted(client_t *cl, const netadr_t *originControl)
 	st->originControl = *originControl;
 }
 
+// A player's real origin, re-pointing its single forward elsewhere (or tearing it down), asked this server --
+// which only had the player forwarded in -- to release the orphaned slot. The sender is the forward socket, so
+// it matches the adopted client whose netchan peer is that address. Drops exactly that client, nobody else.
+void SV_Redirect_HandleReleaseCommand(const netadr_t *from)
+{
+	if (!SV_Redirect_Enabled() || sv_redirect_release.value == 0.0f)
+		return;
+
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (!cl->connected && !cl->active && !cl->spawned)
+			continue;
+
+		redirect_client_t *st = &g_redirect[i];
+		if (!st->adoptedIn || !SV_Redirect_SameAdr(cl->netchan.remote_address, *from))
+			continue;
+
+		Con_Printf("sv_redirect: origin %s released forwarded-in %s (slot %d); dropping\n",
+			NET_AdrToString(*from), cl->name, i);
+		SV_DropClient(cl, FALSE, REDIRECT_RELEASE_REASON);
+		return;
+	}
+}
+
 bool SV_Redirect_IsForwarding(const client_t *cl)
 {
 	if (!SV_Redirect_Enabled())
@@ -1190,7 +1273,17 @@ bool SV_Redirect_IsForwarding(const client_t *cl)
 
 void SV_Redirect_ClientCleanup(const client_t *cl)
 {
-	SV_Redirect_ResetSlot(&g_redirect[SV_Redirect_SlotOf(cl)]);
+	redirect_client_t *st = &g_redirect[SV_Redirect_SlotOf(cl)];
+
+	// The origin is tearing down this player's forward (disconnect, or a handover that never completed): free
+	// the slot(s) we still hold on destination servers before the socket closes, so they do not linger until
+	// their own sv_timeout. The real client is gone or being dropped here, so nothing is disturbed.
+	if (st->state == REDIRECT_FORWARDING || st->state == REDIRECT_AWAIT_RECONNECT)
+		SV_Redirect_SendRelease(st, &st->curDest);
+	if (st->pendingRelease)
+		SV_Redirect_SendRelease(st, &st->oldDest);
+
+	SV_Redirect_ResetSlot(st);
 }
 
 // From SV_ReadPackets for a client packet whose address matched this slot. Returns true when consumed by the
@@ -1212,6 +1305,14 @@ bool SV_Redirect_FilterClientPacket(client_t *cl)
 			return true; // still addressing the origin from before the reconnect; drop
 
 		st->state = REDIRECT_FORWARDING;
+
+		// The client has demonstrably moved onto the new destination (it is acking our reconnect injection).
+		// Only now is it safe to free the slot on the destination we re-pointed away from.
+		if (st->pendingRelease)
+		{
+			SV_Redirect_SendRelease(st, &st->oldDest);
+			st->pendingRelease = false;
+		}
 	}
 
 	if (st->state != REDIRECT_FORWARDING)

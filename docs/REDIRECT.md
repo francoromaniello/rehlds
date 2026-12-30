@@ -74,6 +74,7 @@ install the 32-bit runtime or the server will not start:
 | `sv_redirect_enable`   | `0`                   | Master switch. `0` = feature fully inert, stock behaviour. `1` = enabled. |
 | `sv_redirect_whitelist`| `redirect_targets.txt`| File (in the gamedir) listing allowed destinations / menu entries. |
 | `sv_redirect_timeout`  | `10`                  | Seconds to wait for the destination handshake and for the client to come back after the injected reconnect before giving up and dropping the player. |
+| `sv_redirect_release`  | `1`                   | Proactively free the slot a player leaves behind on a destination (on a re-point, or when the origin tears their forward down) instead of waiting for that server's `sv_timeout`. `1` = release immediately once the player has moved; `0` = leave the old slot to time out on its own. See "Freeing the slot the player left behind" below. |
 
 The legacy `sv_relay_seqadopt` cvar (used by the earlier external-relay PoC)
 still exists and still gates the `seqadopt` connectionless command. It is kept
@@ -217,6 +218,65 @@ A player's **real origin** -- the server where their actual UDP socket terminate
 The destination records who forwarded a player in (the origin's forward-socket
 address) when it processes `seqadopt`, so it knows where to send `redirectback`.
 
+### Data path after a handover (who the client talks to)
+
+This was nailed down deterministically on the loopback mesh (origin instrumented
+to print `net_from` on every `seqadopt`), because the exact post-handover path
+decides how slots must be freed:
+
+- **The real client always talks to its origin.** `reconnect` re-signons the
+  client *on the connection it already has*; it never changes the client's server
+  address. Across any number of hops the client keeps sending its netchan to the
+  origin, and the origin relays to whatever destination is current.
+- **Every destination sees the player from the origin's one forward socket.**
+  On a 4-hop run `A -> B -> C -> D` all three destinations adopted the player
+  from the *same* source `127.0.0.1:NNNNN` -- the single forward socket the origin
+  opened on the first hop and re-points on each later hop.
+- **The origin is therefore a permanent anchor.** It is never dropped while it
+  forwards (`SV_Redirect_FilterClientPacket` keeps its `last_received` fresh), and
+  it keeps exactly one slot for the whole session. Its slot must *not* be freed
+  early: freeing it would close the forward socket and the client's netchan and
+  kill the session. (An origin that appears to "time out" in a mesh is really a
+  *left-behind destination* on a low port, not the anchor -- see below.)
+
+### Freeing the slot the player left behind
+
+A handover only *adds* the player on the new destination; it does nothing to the
+destination the player just left. Because the client no longer talks to that old
+destination (it talks to the origin, which now relays elsewhere), the old
+destination sees the player go quiet and would hold the slot until its own
+`sv_timeout` (60-90 s). A single player bouncing `A -> B -> C -> D` thus pins one
+slot on **every** server at once. Gated by `sv_redirect_release` (default on),
+the origin frees those slots immediately with a `redirect_release` control
+message, mirroring `redirectback`:
+
+- **The message.** `redirect_release` is a connectionless packet the origin sends
+  **from the player's forward socket** to a destination it is abandoning. No
+  argument is needed: the destination sees it coming from exactly the peer
+  address it adopted the player on (one forward socket per player), so it matches
+  the orphaned slot by `netchan.remote_address == net_from` **and** `adoptedIn`,
+  and `SV_DropClient`s only that client (benign reason `Redirected to another
+  server`). It is never sent to the real client and does not touch the player's
+  current connection.
+- **On a re-point.** `SV_Redirect_BeginHandover` captures the destination being
+  abandoned and holds it until the client is confirmed on the new destination --
+  the `AWAIT_RECONNECT -> FORWARDING` transition in
+  `SV_Redirect_FilterClientPacket`, i.e. the first client packet that acks the
+  reconnect injection. Only then is `redirect_release` sent to the old
+  destination, so the old slot is never dropped before the player has actually
+  moved. (If several re-points pile up before the client moves, the older
+  abandoned destinations -- which the client is certainly no longer on -- are
+  released at once; only the immediately-previous one is deferred.)
+- **On origin teardown.** `SV_Redirect_ClientCleanup` (the player disconnects) and
+  the "did not reconnect / dropping" path both release the current destination
+  (and any still-pending old one) before the forward socket closes.
+
+Measured on the loopback mesh with `sv_timeout` forced to 90 s: the left-behind
+slot drops to 0 in roughly 0.5-1 s after the player reaches the next server,
+while the origin's anchor slot and the player's live session are untouched (no
+disconnect). With `sv_redirect_release 0` the same run leaves `A=1 B=1 C=1 D=1`
+for one player, the old timeout-only behaviour.
+
 ### Map changes
 
 - **Destination `changelevel`:** the forwarded player rides it exactly like a
@@ -322,11 +382,12 @@ maintains it next.
 | File | Why |
 |------|-----|
 | `rehlds/engine/sv_redirect.h` | Public surface of the feature: cvar externs, the whitelist-entry struct, pure matcher helpers, and the engine integration hooks. |
-| `rehlds/engine/sv_redirect.cpp` | The whole subsystem: whitelist parse/match (incl. the optional cosmetic display address), per-player forward socket + handshake + packet forwarding, multi-hop re-point, route-back control channel, the `/server` ShowMenu + `menuselect` flow, connect-packet stash/capture, cvar/command registration, map-change exclusions via `IsForwarding`. |
+| `rehlds/engine/sv_redirect.cpp` | The whole subsystem: whitelist parse/match (incl. the optional cosmetic display address), per-player forward socket + handshake + packet forwarding, multi-hop re-point, route-back control channel, proactive slot release (`redirect_release`), the `/server` ShowMenu + `menuselect` flow, connect-packet stash/capture, cvar/command registration, map-change exclusions via `IsForwarding`. |
 | `rehlds/unittests/redirect_tests.cpp` | Unit tests for the whitelist parser/matcher, the named-menu-option rule, and the forward-vs-display address parsing. |
 | `tests/redirect/run-e2e.sh` | Minimal headless smoke: two loopback instances, client redirected A->B seamlessly by the in-process forwarder (no relay). |
 | `tests/redirect/run-e2e-mesh.sh` | Fuller headless e2e (post-deploy): 4-instance mesh exercising `/server`, route-back/one-connection, destination changelevel, origin changelevel, and the forward-vs-display address. |
 | `tests/redirect/run-e2e-reconnect.sh` | Regression e2e for the connect-packet re-capture fix: redirect, then a full client reconnect, then a second redirect must succeed. |
+| `tests/redirect/run-e2e-slot-release.sh` | e2e for proactive slot release: a 4-server mesh with `sv_timeout` forced high, asserting the slot on each server the player leaves frees within a couple of seconds (not at `sv_timeout`) while the origin's anchor slot and the live session are untouched. |
 | `tests/redirect/synthetic_client/` | Vendored headless native-protocol probe used by the e2e scripts. |
 | `docs/REDIRECT.md` | This document. |
 | `docs/redirect/redirect_targets.example.txt` | Commented example whitelist. |
@@ -337,9 +398,9 @@ maintains it next.
 
 | File | Change |
 |------|--------|
-| `rehlds/engine/sv_main.cpp` | Include the header; snapshot the connect packet at the top of `SV_ConnectClient` (`SV_Redirect_StashConnectPacket`) and store it once the slot is known (`SV_Redirect_CaptureConnect`), so it refreshes on every (re)connect; widen the `SV_SeqAdopt` gate to the feature cvar and record the forwarding origin (`SV_Redirect_MarkAdopted`); forward redirected client packets in `SV_ReadPackets`; pump the forwarder in `SV_Frame`; load the whitelist (and register `ShowMenu`) in `SV_ActivateServer`; register cvars/commands in `SV_Init`; skip forwarded players in `SV_SendClientMessages` and in both changelevel client loops (`SV_InactivateClients`, `SV_ActivateServer`). |
+| `rehlds/engine/sv_main.cpp` | Include the header; snapshot the connect packet at the top of `SV_ConnectClient` (`SV_Redirect_StashConnectPacket`) and store it once the slot is known (`SV_Redirect_CaptureConnect`), so it refreshes on every (re)connect; widen the `SV_SeqAdopt` gate to the feature cvar, log the adopting `net_from`, and record the forwarding origin (`SV_Redirect_MarkAdopted`); dispatch the `redirect_release` control message (`SV_Redirect_HandleReleaseCommand`) next to `seqadopt`; forward redirected client packets in `SV_ReadPackets`; pump the forwarder in `SV_Frame`; load the whitelist (and register `ShowMenu`) in `SV_ActivateServer`; register cvars/commands in `SV_Init`; skip forwarded players in `SV_SendClientMessages` and in both changelevel client loops (`SV_InactivateClients`, `SV_ActivateServer`). |
 | `rehlds/engine/sv_user.cpp` | Include the header; intercept `/server`/`menuselect` in `SV_ParseStringCommand` before the game-mod dispatch. |
-| `rehlds/engine/host.cpp` | Include the header; release a player's forward state in `SV_DropClient`. |
+| `rehlds/engine/host.cpp` | Include the header; release a player's forward state in `SV_DropClient` (`SV_Redirect_ClientCleanup`, which now also frees the slot the player still held on its current/old destination before the socket closes). |
 | `rehlds/CMakeLists.txt` | Add `engine/sv_redirect.cpp` and `unittests/redirect_tests.cpp`. |
 
 ---
@@ -410,3 +471,22 @@ fix the second redirect failed with `no stored connect packet`; the test asserts
 the second redirect lands on the destination and that the origin never logs a
 missing connect packet. Result: PASSED (signon #1 on A, #2 on B, reconnect back
 to A as #3, second redirect to B as #4, no disconnect, 315/315 moves acked).
+
+### Proactive slot release
+
+```
+tests/redirect/run-e2e-slot-release.sh
+```
+
+A 4-instance loopback mesh with `sv_timeout` forced to 90 s (so any fast release
+is unambiguously proactive, never a timeout). A single client connects to A and
+is driven `A -> B -> C -> D` and then re-pointed `D -> B`; after each hop the test
+samples every server's active player count and asserts the slot on the server the
+player left frees within the release budget (default 3 s) while the current
+server keeps its slot and the origin keeps exactly one. It also asserts the
+origin never drops the player (permanent anchor), the client never sees a
+disconnect, and the origin logs the `redirect_release` sends. Result: PASSED --
+abandoned slots freed in ~0.5-1 s per hop; per-hop counts `A=1 B=1 C=0 D=0`,
+`A=1 B=0 C=1 D=0`, `A=1 B=0 C=0 D=1`, then `A=1 B=1 C=0 D=0` after the re-point.
+Run it with `RELEASE=0` to see the old timeout-only behaviour (`A=1 B=1 C=1 D=1`
+for one player) for contrast.
