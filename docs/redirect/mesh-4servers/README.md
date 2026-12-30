@@ -9,7 +9,9 @@ This directory ships, for each server `A`..`D`:
 
 - `redirect_targets_<N>.txt` -- that server's destination list (the other three,
   each with a friendly name). This is BOTH the security whitelist and the
-  `/server` menu.
+  `/server` menu. Each line is `<forward>  [display]  [name]`: the forward
+  address is a same-host loopback port (reliable landing on one box), and the
+  display address is the public IP players see in the menu.
 - `server_<N>.cfg` -- a minimal `server.cfg` fragment that turns the feature on.
 
 and one helper:
@@ -26,9 +28,18 @@ and one helper:
 | C      | 27017 | A, B, D      |
 | D      | 27018 | A, B, C      |
 
-All four use `127.0.0.1` here because they share a host. For a cross-host mesh,
-replace `127.0.0.1` in each `redirect_targets_*.txt` with the real IPs; nothing
-else changes (the forwarder binds `INADDR_ANY`, so it routes to any address).
+All four FORWARD to `127.0.0.1` here because they share a host: a same-host
+forward to loopback lands reliably, whereas forwarding to the box's own public
+IP can fail to complete the return path (NAT hairpin / the public IP resolving
+back to loopback). The DISPLAY column (`203.0.113.10:<port>` in the examples,
+replace with this machine's real public IP) is what players see in the menu and
+the "Redirecting you to ..." notice, so they never see `127.0.0.1`. The display
+is cosmetic only: the security check and the actual forward always use the
+forward address.
+
+For a true cross-host mesh (servers on different machines), set the FORWARD
+address to each peer's real IP and drop the display column; nothing else changes
+(the forwarder binds `INADDR_ANY`, so it routes to any address).
 
 ## Install (same-host demo)
 

@@ -1,4 +1,5 @@
 // Server D (port 27018) -- destinations offered to D's players
-127.0.0.1:27015    Dust2
-127.0.0.1:27016    Aztec
-127.0.0.1:27017    Inferno
+// Format: <forward>  [display]  [name]. Replace 203.0.113.10 with the real public IP.
+127.0.0.1:27015    203.0.113.10:27015    Dust2
+127.0.0.1:27016    203.0.113.10:27016    Aztec
+127.0.0.1:27017    203.0.113.10:27017    Inferno

@@ -46,6 +46,7 @@ extern cvar_t sv_redirect_timeout;
 
 const int REDIRECT_IP_OCTETS = 4;
 const int REDIRECT_NAME_MAX = 48;
+const int REDIRECT_DISPLAY_MAX = 32;
 
 // A parsed whitelist line. Every entry is a validation rule (may contain "*" octet wildcards; "0.0.0.0" and
 // "*.*.*.*" mean any IP; an entry with no port matches every port). An entry additionally appears in the
@@ -60,6 +61,10 @@ struct redirect_whitelist_entry_t
 	bool concrete;       // all octets literal AND !anyPort -> usable as a concrete destination
 	bool hasName;
 	char name[REDIRECT_NAME_MAX];
+	// Optional cosmetic DISPLAY address shown to players instead of the forward address (e.g. a public IP
+	// when the forward target is a same-host loopback). Empty = show the forward address. The forward
+	// address (octets/port above) is always what is validated and redirected to; display is never matched.
+	char display[REDIRECT_DISPLAY_MAX];
 };
 
 // Pure helpers, free of engine state, so the unit tests can exercise them directly.
@@ -73,7 +78,8 @@ bool SV_Redirect_EntryIsMenuOption(const redirect_whitelist_entry_t *entry);
 void SV_Redirect_RegisterCvars(void);               // from SV_Init, with the other cvars
 void SV_Redirect_RegisterCommands(void);            // from the server command registration block
 void SV_Redirect_LoadWhitelist(void);               // from SV_ActivateServer (once per map) and the reload command
-void SV_Redirect_CaptureConnect(client_t *cl);      // from SV_ConnectClient, to store the client's connect packet
+void SV_Redirect_StashConnectPacket(void);          // from the top of SV_ConnectClient, snapshots net_message
+void SV_Redirect_CaptureConnect(client_t *cl);      // from SV_ConnectClient, stores the snapshot into the slot
 void SV_Redirect_MarkAdopted(client_t *cl, const netadr_t *originControl); // from SV_SeqAdopt, on the destination
 void SV_Redirect_RunFrame(void);                    // from SV_Frame, after SV_ReadPackets
 bool SV_Redirect_FilterClientPacket(client_t *cl);  // from SV_ReadPackets; true when the packet was forwarded

@@ -88,6 +88,9 @@ struct Options {
     // Optional: after the say (used to open the "/server" menu), send "menuselect <n>" to pick an option.
     int menuSelect = 0;
     int selectDelaySeconds = 2;
+    // Optional: when this many serverinfos have been seen, fully drop and re-handshake to the origin (models
+    // a client reconnecting after a drop/map kick). Used to prove a reconnect re-captures the connect packet.
+    int reconnectAfterServerinfo = 0;
 };
 
 void printEvent(const std::string &line) { std::cout << line << std::endl; }
@@ -102,6 +105,16 @@ public:
         while (Clock::now() < deadline) {
             if (!receivePending()) {
                 return EXIT_FAILURE;
+            }
+            if (reconnectPending_) {
+                // Models a client dropping and reconnecting to the origin (e.g. after a map kick): a full
+                // fresh handshake to the same address. The origin must re-capture the connect packet so the
+                // player stays redirectable.
+                reconnectPending_ = false;
+                reconnectDone_ = true;
+                printEvent("RECONNECT fresh handshake to origin");
+                beginInternalRetry();
+                continue;
             }
             const auto now = Clock::now();
             if (signonsComplete() && sustainDeadline_ == Clock::time_point{}) {
@@ -570,6 +583,10 @@ private:
         }
         ++serverInfosSeen_;
         currentSignonHasResources_ = false; // a new signon started; wait for its resource list
+        if (options_.reconnectAfterServerinfo > 0 && serverInfosSeen_ == options_.reconnectAfterServerinfo &&
+            !reconnectDone_) {
+            reconnectPending_ = true; // handled in the run loop, not mid-parse
+        }
         if (serverInfosSeen_ == 1 && !options_.sayText.empty()) {
             saySendTime_ = Clock::now() + std::chrono::seconds(options_.sayDelaySeconds);
         }
@@ -602,9 +619,15 @@ private:
         }
         if (command == goldsrc::kSvcPrint) {
             const auto text = reader.readString();
-            if (text && text->find(kBadreadPrint) != std::string::npos) {
-                ++serverBadreadPrints_;
-                printEvent(std::format("SERVER_PRINT badread: {}", *text));
+            if (text) {
+                if (text->find(kBadreadPrint) != std::string::npos) {
+                    ++serverBadreadPrints_;
+                }
+                // Log the server print so tests can assert server-to-client text (e.g. the redirect notice
+                // that must show the cosmetic display address). Newlines trimmed to keep one event per line.
+                std::string line = *text;
+                for (auto &c : line) if (c == '\n' || c == '\r') c = ' ';
+                printEvent(std::format("SERVER_PRINT {}", line));
             }
             return true;
         }
@@ -657,6 +680,8 @@ private:
     bool sendMoves_ = false;
     bool sayDone_ = false;
     bool selectDone_ = false;
+    bool reconnectPending_ = false;
+    bool reconnectDone_ = false;
     Clock::time_point saySendTime_{};
     Clock::time_point sustainDeadline_{};
     Clock::time_point nextReliableKeepalive_{};
@@ -701,6 +726,8 @@ int main(int argc, char **argv) {
             options.menuSelect = std::atoi(value);
         } else if (option == "--select-delay") {
             options.selectDelaySeconds = std::atoi(value);
+        } else if (option == "--reconnect-after-serverinfo") {
+            options.reconnectAfterServerinfo = std::atoi(value);
         } else {
             printUsage();
             return EXIT_FAILURE;

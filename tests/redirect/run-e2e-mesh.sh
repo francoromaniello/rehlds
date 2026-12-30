@@ -35,6 +35,9 @@ C_MAP2="${C_MAP2:-stalkyard}" # destination changelevel target
 A_MAP2="${A_MAP2:-snark_pit}" # origin changelevel target (must stay invisible to the forwarded player)
 
 PLAYER_NAME="redirect-probe"
+# Cosmetic display address for A's entry for B (RFC 5737 TEST-NET-3, never routed): the forward still goes to
+# the loopback B port, but the menu and redirect notice must show this instead.
+DISPLAY_ADDR="${DISPLAY_ADDR:-203.0.113.60:$B_PORT}"
 PRE_HANDOVER_PLAY_SECONDS="${PRE_HANDOVER_PLAY_SECONDS:-6}"
 SUSTAIN_SECONDS="${SUSTAIN_SECONDS:-18}"
 REDIRECT_TIMEOUT="${REDIRECT_TIMEOUT:-4}"
@@ -108,8 +111,10 @@ echo "=== install this fork's engine into $HLDS_DIR (throwaway)"
 cp "$REPO_DIR/build/rehlds/engine_i486.so" "$HLDS_DIR/engine_i486.so"
 
 echo "=== write each server's whitelist (the other three, named; A lists B first so '/server 1' == B)"
+# A's entry for B uses an optional DISPLAY address ($DISPLAY_ADDR): forward to the loopback B port, but show
+# the display address in the menu and the redirect notice. Proves forward != displayed text.
 cat > "$HLDS_DIR/$HLDS_GAME/redirect_targets_A.txt" <<EOF
-$BIND_IP:$B_PORT   Bounce Arena
+$BIND_IP:$B_PORT   $DISPLAY_ADDR   Bounce Arena
 $BIND_IP:$C_PORT   Boot Camp
 $BIND_IP:$D_PORT   Datacore
 EOF
@@ -160,6 +165,15 @@ if wait_for "$CLIENT_LOG" "^SERVERINFO.*map=maps/$B_MAP.bsp" "$STEP_TIMEOUT_SECO
 	grep -q "showing /server menu to $PLAYER_NAME" "$RUN_DIR/server-A.log" \
 		&& pass "origin A sent the ShowMenu user message" \
 		|| echo "NOTE: ShowMenu server line not captured (buffered/DPrintf); client reaching B is authoritative"
+	grep -q "^SERVER_PRINT.*Redirecting you to $DISPLAY_ADDR" "$CLIENT_LOG" \
+		&& pass "redirect notice showed the display address ($DISPLAY_ADDR), not the forward address" \
+		|| fail "redirect notice did not show the display address ($DISPLAY_ADDR)"
+	grep -qE "^SERVER_PRINT.*Redirecting you to $BIND_IP:$B_PORT([^0-9]|$)" "$CLIENT_LOG" \
+		&& fail "redirect notice leaked the forward loopback address instead of the display address" \
+		|| pass "forward loopback address was not shown to the player"
+	grep -q "told $BIND_IP:$B_PORT to adopt" "$RUN_DIR/server-A.log" \
+		&& pass "origin A seqadopted to the forward address ($BIND_IP:$B_PORT), not the display" \
+		|| echo "NOTE: adopt server line not captured (buffered); client reaching B via forward is authoritative"
 else
 	fail "/server menu never moved the player to B"; cat "$CLIENT_LOG"
 fi

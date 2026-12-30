@@ -127,6 +127,31 @@ TEST(WhitelistNamedMenuEntries, Redirect, 1000)
 	CHECK("named port-less is NOT a menu option", !SV_Redirect_EntryIsMenuOption(&entry));
 }
 
+TEST(WhitelistDisplayAddress, Redirect, 1000)
+{
+	redirect_whitelist_entry_t entry;
+
+	// forward display name: the forward address is matched/redirected; display is only shown.
+	CHECK("forward+display+name parses", SV_Redirect_ParseWhitelistLine("127.0.0.1:27016  189.73.135.209:27016  Aztec", &entry));
+	CHECK("display captured verbatim", !Q_strcmp(entry.display, "189.73.135.209:27016"));
+	CHECK("name captured after display", !Q_strcmp(entry.name, "Aztec"));
+	netadr_t fwd = MakeAdr(127, 0, 0, 1, 27016);
+	CHECK("validation uses the forward address", SV_Redirect_EntryMatch(&entry, &fwd));
+	netadr_t disp = MakeAdr(189, 73, 135, 209, 27016);
+	CHECK("validation does NOT use the display address", !SV_Redirect_EntryMatch(&entry, &disp));
+	CHECK("forward+display+name is a menu option", SV_Redirect_EntryIsMenuOption(&entry));
+
+	// A display address with no trailing name.
+	CHECK("forward+display parses", SV_Redirect_ParseWhitelistLine("127.0.0.1:27017  198.51.100.4:27017", &entry));
+	CHECK("display captured without a name", !Q_strcmp(entry.display, "198.51.100.4:27017"));
+	CHECK("no name present", !entry.hasName);
+
+	// No display: a non-address token is the friendly name, display stays empty (old format preserved).
+	CHECK("name-only still parses", SV_Redirect_ParseWhitelistLine("127.0.0.1:27018  Datacore", &entry));
+	CHECK("no display for a name-only line", entry.display[0] == '\0');
+	CHECK("name-only name captured", !Q_strcmp(entry.name, "Datacore"));
+}
+
 TEST(WhitelistListMatch, Redirect, 1000)
 {
 	const char *lines[] = {

@@ -13,9 +13,18 @@
 //  One destination per line. Blank lines are ignored. Anything after  //  or
 //  #  on a line is a comment.
 //
-//  Each line is:   <address>[:port]   [friendly name]
-//  The optional friendly name (everything after the address) is what players
-//  see in the in-game "/server" menu.
+//  Each line is:   <forward address>[:port]   [display address]   [friendly name]
+//  - forward address: where the player is actually sent (validated + redirected
+//    to). This is the only field used for the security check below.
+//  - display address (OPTIONAL): an address shown to players in the "/server"
+//    menu and in the "Redirecting you to ..." notice INSTEAD of the forward
+//    address. It is purely cosmetic and is never validated or connected to.
+//    It must look like an address (start with a digit and contain a dot) so it
+//    can be told apart from a friendly name. If omitted, the forward address is
+//    shown. Use it when you forward to a same-host loopback address but want
+//    players to see your public IP:   127.0.0.1:27016  203.0.113.10:27016  Aztec
+//  - friendly name (OPTIONAL): everything after the addresses. It curates which
+//    lines may appear in the "/server" menu (see below).
 //
 //  FORMATS (all combinable):
 //    1.2.3.4            an exact IP, ANY port
@@ -40,10 +49,15 @@
 // ============================================================================
 
 // ---- menu choices: exact IP + exact port + a friendly name ----
-// These three show up in the player's "/server" menu AND are allowed targets.
+// These show up in the player's "/server" menu AND are allowed targets.
 127.0.0.1:27016        Arena (Dust2)
 203.0.113.10:27015     Remote Deathmatch
 198.51.100.20:27015    Classic Pub
+
+// ---- same-host forward with a public display address ----
+// Forward to a loopback port on this machine (which lands reliably same-host),
+// but show the public IP to players. Validation uses the forward (127.0.0.1).
+127.0.0.1:27017        203.0.113.10:27017   Aztec (this box)
 
 // ---- security-only rules: wildcard / no port (NOT shown in the menu) ----
 // An operator's "sv_redirect" may target anything matching these, but players

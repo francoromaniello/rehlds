@@ -83,6 +83,10 @@ const int REDIRECT_MENU_TEXT_MAX = 1024;
 static redirect_whitelist_entry_t g_redirectWhitelist[REDIRECT_MAX_WHITELIST_ENTRIES];
 static int g_redirectWhitelistCount = 0;
 
+// Snapshot of the connect datagram taken at the top of SV_ConnectClient (see SV_Redirect_StashConnectPacket).
+static unsigned char g_stashedConnectPacket[REDIRECT_CONNECT_PACKET_MAX];
+static int g_stashedConnectPacketLen = 0;
+
 enum redirect_state_t
 {
 	REDIRECT_IDLE,            // not forwarding; the client is a normal local player
@@ -202,9 +206,38 @@ bool SV_Redirect_ParseWhitelistLine(const char *line, redirect_whitelist_entry_t
 	if (alen == 0)
 		return false;
 
-	// The friendly name: the remainder of the line, trimmed, up to an inline comment.
+	// Optional DISPLAY token (an address shown to players instead of the forward address). It is the next
+	// whitespace-delimited token when that token looks like an address (starts with a digit and contains a
+	// dot), e.g. "127.0.0.1:27016  189.73.135.209:27016  Aztec". Otherwise there is no display and the
+	// remainder is the friendly name, keeping the old "forward  name" format working.
 	while (*p == ' ' || *p == '\t')
 		p++;
+	{
+		const char *tokEnd = p;
+		while (*tokEnd && *tokEnd != ' ' && *tokEnd != '\t' && *tokEnd != '\r' && *tokEnd != '\n')
+			tokEnd++;
+		int tokLen = (int)(tokEnd - p);
+		bool looksLikeAddr = tokLen > 0 && p[0] >= '0' && p[0] <= '9';
+		if (looksLikeAddr)
+		{
+			bool hasDot = false;
+			for (const char *q = p; q < tokEnd; q++)
+				if (*q == '.') { hasDot = true; break; }
+			looksLikeAddr = hasDot;
+		}
+		if (looksLikeAddr)
+		{
+			int dlen = 0;
+			for (const char *q = p; q < tokEnd && dlen < REDIRECT_DISPLAY_MAX - 1; q++)
+				entry.display[dlen++] = *q;
+			entry.display[dlen] = '\0';
+			p = tokEnd;
+			while (*p == ' ' || *p == '\t')
+				p++;
+		}
+	}
+
+	// The friendly name: the remainder of the line, trimmed, up to an inline comment.
 	if (*p && *p != '\r' && *p != '\n' && *p != REDIRECT_COMMENT_HASH && !(p[0] == REDIRECT_COMMENT_SLASH && p[1] == REDIRECT_COMMENT_SLASH))
 	{
 		int nlen = 0;
@@ -604,7 +637,7 @@ static bool SV_Redirect_StartOrRepoint(client_t *cl, redirect_client_t *st, cons
 {
 	if (st->connectPacketLen <= 0)
 	{
-		Con_Printf("sv_redirect: %s has no stored connect packet (connected before the feature was enabled); cannot redirect\n", cl->name);
+		Con_Printf("sv_redirect: %s has no stored connect packet; cannot redirect\n", cl->name);
 		return false;
 	}
 
@@ -852,10 +885,12 @@ static void SV_Redirect_ShowMenu(client_t *cl)
 			break;
 		keys |= (1 << i); // key (i+1)
 		// Show the destination address (ip:port), not the friendly name: operators asked players to see
-		// exactly where a choice sends them. The name column still curates which entries are menu options.
+		// exactly where a choice sends them. Prefer the cosmetic display address when the line set one (e.g.
+		// a public IP while the forward target is loopback). The name column still curates menu inclusion.
 		netadr_t adr;
 		SV_Redirect_EntryToAdr(options[idx], &adr);
-		len += Q_snprintf(text + len, sizeof(text) - len, "%d. %s\n", i + 1, NET_AdrToString(adr));
+		const char *shown = options[idx]->display[0] ? options[idx]->display : NET_AdrToString(adr);
+		len += Q_snprintf(text + len, sizeof(text) - len, "%d. %s\n", i + 1, shown);
 	}
 
 	bool hasNext = (st->menuPage + 1) < pages;
@@ -904,7 +939,9 @@ static bool SV_Redirect_MenuSelect(client_t *cl, int slot)
 			netadr_t dest;
 			SV_Redirect_EntryToAdr(options[idx], &dest);
 			host_client = cl;
-			SV_ClientPrintf("Redirecting you to %s...\n", NET_AdrToString(dest));
+			// Forward/validate against the forward address; show the cosmetic display address if present.
+			const char *shown = options[idx]->display[0] ? options[idx]->display : NET_AdrToString(dest);
+			SV_ClientPrintf("Redirecting you to %s...\n", shown);
 			SV_Redirect_RequestForClient(cl, &dest, false);
 			return true;
 		}
@@ -1097,19 +1134,41 @@ static void SV_Redirect_ResetSlot(redirect_client_t *st)
 	st->pending = REDIRECT_HS_NONE;
 }
 
+void SV_Redirect_StashConnectPacket(void)
+{
+	if (!SV_Redirect_Enabled())
+		return;
+
+	// Snapshot the raw connect datagram while net_message still holds it (the very top of SV_ConnectClient).
+	// SV_ConnectClient later runs pfnClientDisconnect and Steam disconnect notifications on the reconnect
+	// path, which can consume/overwrite net_message before SV_Redirect_CaptureConnect runs; reading it there
+	// directly would miss the packet on a reconnect and leave the player non-redirectable.
+	int len = net_message.cursize;
+	if (len > 0 && len <= REDIRECT_CONNECT_PACKET_MAX)
+	{
+		Q_memcpy(g_stashedConnectPacket, net_message.data, len);
+		g_stashedConnectPacketLen = len;
+	}
+	else
+	{
+		g_stashedConnectPacketLen = 0;
+	}
+}
+
 void SV_Redirect_CaptureConnect(client_t *cl)
 {
 	if (!SV_Redirect_Enabled())
 		return;
 
 	redirect_client_t *st = &g_redirect[SV_Redirect_SlotOf(cl)];
-	SV_Redirect_ResetSlot(st); // a fresh connection ends any stale forward state for this slot
+	SV_Redirect_ResetSlot(st); // a fresh (re)connection ends any stale forward state for this slot
 
-	int len = net_message.cursize;
-	if (len > 0 && len <= REDIRECT_CONNECT_PACKET_MAX)
+	// Store the packet snapshotted at the top of this connect, so a reconnect refreshes it just like a
+	// first connect. Without a valid snapshot the slot keeps connectPacketLen 0 (not redirectable).
+	if (g_stashedConnectPacketLen > 0)
 	{
-		Q_memcpy(st->connectPacket, net_message.data, len);
-		st->connectPacketLen = len;
+		Q_memcpy(st->connectPacket, g_stashedConnectPacket, g_stashedConnectPacketLen);
+		st->connectPacketLen = g_stashedConnectPacketLen;
 	}
 }
 

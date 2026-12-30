@@ -2358,6 +2358,11 @@ void EXT_FUNC SV_ConnectClient_internal(void)
 	Q_memcpy(&adr, &net_from, sizeof(adr));
 	nAuthProtocol = -1;
 	reconnect = FALSE;
+
+	// Snapshot the raw connect datagram now, while net_message still holds it, so the redirect forwarder can
+	// replay it later. Must happen before the reconnect path's disconnect/Steam calls, which can clobber
+	// net_message. Stored into the client's slot by SV_Redirect_CaptureConnect once the slot is known.
+	SV_Redirect_StashConnectPacket();
 	port = Q_atoi("27005");
 	if (Cmd_Argc() < 5)
 	{

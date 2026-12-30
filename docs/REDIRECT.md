@@ -41,6 +41,11 @@ You do not need to be a programmer. Three steps:
    file is read once when a map starts; after editing it run `sv_redirect_reload`
    on the console (or change the map).
 
+   If several of your servers run on the **same machine**, forward to
+   `127.0.0.1:<port>` and add your public IP as a display address so players
+   still see it (`127.0.0.1:27016  203.0.113.10:27016  Aztec`); see "Whitelist
+   file format" below.
+
 3. **Use it.**
    - Players type `/server` (or `/servers`) in chat to open a menu of the
      servers above and press a number to jump.
@@ -145,7 +150,7 @@ shown in the menu.
 ### Whitelist file format
 
 ```
-<address>[:port]   [friendly name]
+<forward address>[:port]   [display address]   [friendly name]
 ```
 
 | Pattern              | Matches                                   | In `/server` menu? |
@@ -158,6 +163,27 @@ shown in the menu.
 | `0.0.0.0:27015`      | any IP, only port 27015                   | no                 |
 
 `//` and `#` start comments; blank lines are ignored.
+
+**Forward vs display address.** The first address is the **forward** address:
+the only one that is validated and that players are actually sent to. An
+optional second address is a **display** address, shown in the `/server` menu
+and the "Redirecting you to ..." notice instead of the forward address; it is
+cosmetic and is never validated or connected to. A token counts as the display
+address only if it looks like an address (starts with a digit and contains a
+dot); otherwise it is taken as the start of the friendly name, so the old
+`<address> <name>` format keeps working unchanged.
+
+The display address exists for the same-host case: forwarding to this machine's
+own public IP can fail to complete the return path (NAT hairpin, or the public
+IP resolving back to loopback), while a forward to `127.0.0.1` lands reliably.
+So you forward to loopback but show the public IP:
+
+```
+127.0.0.1:27016   203.0.113.10:27016   Aztec
+```
+
+Players see `203.0.113.10:27016`; the engine validates and forwards to
+`127.0.0.1:27016`.
 
 ---
 
@@ -308,6 +334,27 @@ maintains it next.
    every client's signon userreg before any menu is sent; otherwise the client
    would receive a menu with an unknown message id.
 
+7. **Connect packet lost on reconnect ("no stored connect packet").** The
+   forwarder replays the client's original `connect` datagram to the destination,
+   so it has to keep a copy. It was first captured by reading the global
+   `net_message` late inside `SV_ConnectClient_internal`. That worked on a fresh
+   connect but failed on a **reconnect** (a player who had been redirected, then
+   dropped -- e.g. by a map that kicks them, or an origin restart -- and
+   reconnected): the reconnect path runs `pfnClientDisconnect` and the Steam
+   disconnect notifications before that point, which can consume/overwrite
+   `net_message`, so the capture stored nothing and every later redirect printed
+   `sv_redirect: <player> has no stored connect packet; cannot redirect`. Fix:
+   snapshot the raw datagram at the very **top** of `SV_ConnectClient_internal`
+   (`SV_Redirect_StashConnectPacket`, before any disconnect/Steam call can touch
+   `net_message`) and copy the snapshot into the slot once it is known
+   (`SV_Redirect_CaptureConnect`). The capture now refreshes on every full
+   (re)connection. The old message, which blamed "connected before the feature
+   was enabled", was also corrected to state the real condition. Covered by
+   `tests/redirect/run-e2e-reconnect.sh`. (Known, documented limitation: an
+   origin **process** restart still drops its forwarded players, because the
+   in-memory forward state is lost; they simply reconnect and can be redirected
+   again.)
+
 ---
 
 ## 6. Files changed
@@ -317,10 +364,11 @@ maintains it next.
 | File | Why |
 |------|-----|
 | `rehlds/engine/sv_redirect.h` | Public surface of the feature: cvar externs, the whitelist-entry struct, pure matcher helpers, and the engine integration hooks. |
-| `rehlds/engine/sv_redirect.cpp` | The whole subsystem: whitelist parse/match, per-player forward socket + handshake + packet forwarding, multi-hop re-point, route-back control channel, the `/server` ShowMenu + `menuselect` flow, cvar/command registration, map-change exclusions via `IsForwarding`. |
-| `rehlds/unittests/redirect_tests.cpp` | Unit tests for the whitelist parser/matcher and the named-menu-option rule. |
+| `rehlds/engine/sv_redirect.cpp` | The whole subsystem: whitelist parse/match (incl. the optional cosmetic display address), per-player forward socket + handshake + packet forwarding, multi-hop re-point, route-back control channel, the `/server` ShowMenu + `menuselect` flow, connect-packet stash/capture, cvar/command registration, map-change exclusions via `IsForwarding`. |
+| `rehlds/unittests/redirect_tests.cpp` | Unit tests for the whitelist parser/matcher, the named-menu-option rule, and the forward-vs-display address parsing. |
 | `tests/redirect/run-e2e.sh` | Minimal headless smoke: two loopback instances, client redirected A->B seamlessly by the in-process forwarder (no relay). |
-| `tests/redirect/run-e2e-mesh.sh` | Fuller headless e2e (post-deploy): 4-instance mesh exercising `/server`, route-back/one-connection, destination changelevel, and origin changelevel. |
+| `tests/redirect/run-e2e-mesh.sh` | Fuller headless e2e (post-deploy): 4-instance mesh exercising `/server`, route-back/one-connection, destination changelevel, origin changelevel, and the forward-vs-display address. |
+| `tests/redirect/run-e2e-reconnect.sh` | Regression e2e for the connect-packet re-capture fix: redirect, then a full client reconnect, then a second redirect must succeed. |
 | `tests/redirect/synthetic_client/` | Vendored headless native-protocol probe used by the e2e scripts. |
 | `docs/REDIRECT.md` | This document. |
 | `docs/redirect/redirect_targets.example.txt` | Commented example whitelist. |
@@ -331,7 +379,7 @@ maintains it next.
 
 | File | Change |
 |------|--------|
-| `rehlds/engine/sv_main.cpp` | Include the header; capture the client's connect packet in `SV_ConnectClient`; widen the `SV_SeqAdopt` gate to the feature cvar and record the forwarding origin (`SV_Redirect_MarkAdopted`); forward redirected client packets in `SV_ReadPackets`; pump the forwarder in `SV_Frame`; load the whitelist (and register `ShowMenu`) in `SV_ActivateServer`; register cvars/commands in `SV_Init`; skip forwarded players in `SV_SendClientMessages` and in both changelevel client loops (`SV_InactivateClients`, `SV_ActivateServer`). |
+| `rehlds/engine/sv_main.cpp` | Include the header; snapshot the connect packet at the top of `SV_ConnectClient` (`SV_Redirect_StashConnectPacket`) and store it once the slot is known (`SV_Redirect_CaptureConnect`), so it refreshes on every (re)connect; widen the `SV_SeqAdopt` gate to the feature cvar and record the forwarding origin (`SV_Redirect_MarkAdopted`); forward redirected client packets in `SV_ReadPackets`; pump the forwarder in `SV_Frame`; load the whitelist (and register `ShowMenu`) in `SV_ActivateServer`; register cvars/commands in `SV_Init`; skip forwarded players in `SV_SendClientMessages` and in both changelevel client loops (`SV_InactivateClients`, `SV_ActivateServer`). |
 | `rehlds/engine/sv_user.cpp` | Include the header; intercept `/server`/`menuselect` in `SV_ParseStringCommand` before the game-mod dispatch. |
 | `rehlds/engine/host.cpp` | Include the header; release a player's forward state in `SV_DropClient`. |
 | `rehlds/CMakeLists.txt` | Add `engine/sv_redirect.cpp` and `unittests/redirect_tests.cpp`. |
@@ -385,5 +433,22 @@ A 4-instance loopback mesh that additionally exercises the `/server` menu
 (client opens the menu and selects a key), route-back / one-connection (an
 operator request made on a destination is routed back to the real origin, which
 re-points its single forward), a `changelevel` on the destination (the player
-rides it), and a `changelevel` on the origin (invisible to the forwarded
-player). This is the granular battery intended to run after deployment.
+rides it), a `changelevel` on the origin (invisible to the forwarded player),
+and the forward-vs-display address (A's entry for B forwards to a loopback port
+but shows a display address; the test asserts the player lands via the forward
+while the notice shows the display and never leaks the loopback address). This
+is the granular battery intended to run after deployment.
+
+### Reconnect regression (connect-packet re-capture)
+
+```
+tests/redirect/run-e2e-reconnect.sh
+```
+
+Origin `:28015`, destination `:28016`. The client connects to the origin, is
+redirected to the destination, then performs a **full fresh reconnect** to the
+origin (modelling a drop/map-kick), and is redirected a second time. Before the
+fix the second redirect failed with `no stored connect packet`; the test asserts
+the second redirect lands on the destination and that the origin never logs a
+missing connect packet. Result: PASSED (signon #1 on A, #2 on B, reconnect back
+to A as #3, second redirect to B as #4, no disconnect, 315/315 moves acked).
