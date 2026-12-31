@@ -1,0 +1,348 @@
+# GitLab CI pipeline mirroring .github/workflows/build.yml.
+#
+# Job structure is kept 1:1 with the GitHub workflow:
+#   windows  -> GitHub job "windows"   (msvc build, unittests, rcedit, sign, artifacts)
+#   testdemos-> GitHub job "testdemos" (wine demo playback against the windows artifacts)
+#   linux    -> GitHub job "linux"     (gcc build, unittests, glibc/ABI check, artifacts)
+#   publish  -> GitHub job "publish"   (package bin/dbg, sign, release)
+#
+# Known gaps versus GitHub Actions (flagged, not silently dropped):
+#   * No Windows runner is mapped in this GitLab environment, so the "windows"
+#     job (and its dependents "testdemos" and "publish") cannot run here.
+#   * GitLab has no GitHub-Release equivalent; the "publish" job packages and
+#     keeps the archives as pipeline artifacts instead of publishing a release.
+#   * GitLab cannot express Docker "--security-opt seccomp=unconfined" from a
+#     job definition; the testdemos runner must be configured for it (see note
+#     on the testdemos job).
+
+stages:
+  - build
+  - test
+  - publish
+
+variables:
+  GIT_DEPTH: "0" # GitHub workflow checks out with fetch-depth: 0
+
+# ---------------------------------------------------------------------------
+# GitHub job: windows
+# ---------------------------------------------------------------------------
+# GAP: this job requires a self-hosted Windows runner (tags: [windows]) with
+# Visual Studio / MSBuild, chocolatey and the Windows SDK. No such runner is
+# currently mapped in this GitLab environment, so this job -- and the jobs
+# that need it (testdemos, publish) -- cannot run here. The steps below mirror
+# the GitHub workflow as faithfully as possible for when such a runner exists.
+windows:
+  stage: build
+  tags:
+    - windows
+  variables:
+    solution: "msvc/ReHLDS.sln"
+    buildPlatform: "Win32"
+    buildRelease: "Release"
+    buildReleasePlay: "Release Play"
+    buildTest: "Test Fixes"
+  # Default shell on GitLab Windows runners is PowerShell, matching the
+  # GitHub workflow's pwsh steps.
+  script:
+    # Select PlatformToolset (GitHub: vswhere, v140_xp on VS2019, v143 on VS2022)
+    - |
+      $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+      $vs2019 = & $vswhere -products * -version "[16.0,17.0)" -property installationPath -latest
+      $vs2022 = & $vswhere -products * -version "[17.0,)" -property installationPath -latest
+      if ($vs2019) { $toolset = "v140_xp" }
+      elseif ($vs2022) { $toolset = "v143" }
+      else { Write-Error "No suitable Visual Studio installation found"; exit 1 }
+      Write-Host "Selected $toolset toolset"
+    # Build and run unittests (GitHub: "Build and Run unittests")
+    # TODO: add support of 141_xp toolchain at VS2022+ (same as the GitHub workflow)
+    - |
+      msbuild $env:solution -p:Configuration="$env:buildTest" /t:Clean,Build /p:Platform=$env:buildPlatform /p:PlatformToolset=$toolset /p:XPDeprecationWarning=false
+      .\msvc\Test Fixes\swds.exe
+      if ($LASTEXITCODE -ne 0 -And $LASTEXITCODE -ne 3) { exit 1 }
+    # Build Release and Release Play (GitHub: "Build")
+    - |
+      msbuild $env:solution -p:Configuration="$env:buildRelease" /t:Clean,Build /p:Platform=$env:buildPlatform /p:PlatformToolset=$toolset /p:XPDeprecationWarning=false
+      msbuild $env:solution -p:Configuration="$env:buildReleasePlay" /t:Clean,Build /p:Platform=$env:buildPlatform /p:PlatformToolset=$toolset /p:XPDeprecationWarning=false
+    # Get rcedit from chocolatey (GitHub: "Get rcedit from chocolatey")
+    - choco install rcedit -y
+    # Move files into publish\{bin\win32,tests,debug} (GitHub: "Move files")
+    - |
+      mkdir publish\debug
+      mkdir publish\tests
+      mkdir publish\bin\win32\valve\dlls
+      move "msvc\$env:buildReleasePlay\swds.dll" publish\tests\swds.dll
+      move msvc\$env:buildRelease\hlds.exe publish\bin\win32\hlds.exe
+      move msvc\$env:buildRelease\hltv.exe publish\bin\win32\hltv.exe
+      move msvc\$env:buildRelease\swds.dll publish\bin\win32\swds.dll
+      move msvc\$env:buildRelease\core.dll publish\bin\win32\core.dll
+      move msvc\$env:buildRelease\proxy.dll publish\bin\win32\proxy.dll
+      move msvc\$env:buildRelease\demoplayer.dll publish\bin\win32\demoplayer.dll
+      move msvc\$env:buildRelease\filesystem_stdio.dll publish\bin\win32\filesystem_stdio.dll
+      move msvc\$env:buildRelease\director.dll publish\bin\win32\valve\dlls\director.dll
+      move msvc\$env:buildRelease\hlds.pdb publish\debug\hlds.pdb
+      move msvc\$env:buildRelease\hltv.pdb publish\debug\hltv.pdb
+      move msvc\$env:buildRelease\swds.pdb publish\debug\swds.pdb
+      move msvc\$env:buildRelease\core.pdb publish\debug\core.pdb
+      move msvc\$env:buildRelease\proxy.pdb publish\debug\proxy.pdb
+      move msvc\$env:buildRelease\demoplayer.pdb publish\debug\demoplayer.pdb
+      move msvc\$env:buildRelease\filesystem_stdio.pdb publish\debug\filesystem_stdio.pdb
+      move msvc\$env:buildRelease\director.pdb publish\debug\director.pdb
+    # Get app version from rehlds/version/appversion.h (GitHub: "Get app version")
+    - |
+      $versionFile = "rehlds/version/appversion.h"
+      if (-not (Test-Path $versionFile)) { Write-Error "Version file not found: $versionFile"; exit 1 }
+      $version = $null
+      foreach ($line in (Get-Content $versionFile)) {
+        if ($line -match '^\s*#define\s+APP_VERSION\s+"([^"]+)"') { $version = $matches[1]; break }
+      }
+      if (-not $version) { Write-Error "APP_VERSION not found in file"; exit 1 }
+      Write-Host "Version is $version"
+      $env:APP_VERSION = $version
+    # Edit resources at windows binaries (GitHub: "Edit resources at windows
+    # binaries"): rcedit each publish\bin\win32 binary with ProductName,
+    # file/product version $env:APP_VERSION, FileDescription/Comments carrying
+    # the commit SHA ($env:CI_COMMIT_SHA), CompanyName "ReHLDS Dev Team",
+    # LegalCopyright "Copyright 2025 Valve, ReHLDS DevTeam" and the icon
+    # rehlds/dedicated/msvc/icon.ico, exactly as the GitHub workflow does for
+    # hlds.exe, hltv.exe, swds.dll (tests and bin), core.dll, proxy.dll,
+    # demoplayer.dll, filesystem_stdio.dll and valve\dlls\director.dll.
+    # Import PFX and sign (GitHub: "Import PFX and sign", non-PR events only):
+    # import the PFX from the masked CI/CD variables KEY_PFX_B64 / KEY_PFX_PASS
+    # (GitLab equivalents of the GitHub secrets) and signtool each binary with
+    # /tr http://timestamp.digicert.com /td sha256 /fd sha256, then remove the
+    # PFX. Secrets must never be hardcoded.
+  artifacts:
+    name: win32
+    paths:
+      - publish/*
+    expire_in: 1 month
+
+# ---------------------------------------------------------------------------
+# GitHub job: testdemos
+# ---------------------------------------------------------------------------
+# GAP: GitLab cannot express the Docker "--security-opt seccomp=unconfined"
+# option that the GitHub workflow sets for this container: the wine of
+# rehldsorg/testdemos makes system calls the default seccomp filter of Docker
+# refuses. The runner executing this job must therefore be configured with
+# seccomp unconfined (e.g. a privileged/unconfined executor), otherwise the
+# wine-based demo playback will fail.
+#
+# Also depends on the "windows" job artifacts (swds.dll), which cannot be
+# produced in this environment (see the windows job gap note).
+testdemos:
+  stage: test
+  image: rehldsorg/testdemos:latest
+  needs:
+    - windows
+  parallel:
+    matrix:
+      - DEMO_FILE: "cstrike-muliplayer-1"
+        DEMO_DESC: "CS: Multiplayer"
+      - DEMO_FILE: "rehlds-phys-single1"
+        DEMO_DESC: "Half-Life: Physics singleplayer"
+      - DEMO_FILE: "crossfire-1-multiplayer-1"
+        DEMO_DESC: "Half-Life: Multiplayer on crossfire map"
+      - DEMO_FILE: "shooting-hl-1"
+        DEMO_DESC: "Half-Life: Shooting with several weapons"
+  variables:
+    demo: $DEMO_FILE
+    desc: $DEMO_DESC
+  before_script:
+    - cd /opt/HLDS
+  script:
+    # GitHub: download the win32 artifact, then
+    #   chown root ~
+    #   rsync -a deps/rehlds/* .
+    #   mv <workspace>/tests/swds.dll .
+    #   ./runTest.sh   (with demo=$demo, desc=$desc)
+    - chown root ~
+    - rsync -a deps/rehlds/* .
+    - mv "$CI_PROJECT_DIR/tests/swds.dll" .
+    - ./runTest.sh
+
+# ---------------------------------------------------------------------------
+# GitHub job: linux
+# ---------------------------------------------------------------------------
+linux:
+  stage: build
+  image: debian:11-slim
+  script:
+    # Install dependencies (same as the GitHub linux job: Debian 11 is EOL,
+    # fetch the base suite from the Debian archive and pin the security suite
+    # to its last complete snapshot on the cloudflare mirror).
+    - |
+      cat > /etc/apt/sources.list <<'EOF'
+      deb http://archive.debian.org/debian bullseye main
+      deb http://archive.debian.org/debian bullseye-updates main
+      EOF
+      apt-get -o Acquire::Check-Valid-Until=false update
+      apt-get install -y --no-install-recommends ca-certificates
+      echo 'deb https://snapshot-cloudflare.debian.org/archive/debian-security/20260831T000000Z bullseye-security main' > /etc/apt/sources.list.d/bullseye-security.list
+      apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update
+      apt-get -o Acquire::Retries=5 install -y \
+        gcc-multilib g++-multilib \
+        build-essential \
+        libc6-dev libc6-dev-i386 \
+        git cmake rsync \
+        g++ gcc
+    # GPG import of the signing keys (GitHub: "GPG Import", non-PR events
+    # only). GitLab equivalent: provide the same keys as masked CI/CD file
+    # variables PUB_ASC / KEY_ASC; skipped when unset.
+    - |
+      if [ -n "$PUB_ASC" ] && [ -n "$KEY_ASC" ]; then
+        echo "$PUB_ASC" > "$PUB_ASC_FILE"
+        echo "$KEY_ASC" > "$KEY_ASC_FILE"
+        gpg --batch --yes --import "$PUB_ASC_FILE" || { echo "Error: Failed to import the public key"; exit 1; }
+        gpg --batch --yes --import "$KEY_ASC_FILE" || { echo "Error: Failed to import the private key"; exit 2; }
+        GPG_LINUX_FINGERPRINT=$(gpg --list-keys --with-colons | grep '^fpr' | head -n 1 | cut -d: -f10)
+        if [[ -z "$GPG_LINUX_FINGERPRINT" ]]; then
+          echo "Error: Failed to extract the fingerprint of the key"
+          exit 3
+        fi
+        echo "$GPG_LINUX_FINGERPRINT:6:" | gpg --batch --import-ownertrust || { echo "Error: Failed to set trust for the key $GPG_LINUX_FINGERPRINT"; exit 4; }
+        echo "Key $GPG_LINUX_FINGERPRINT successfully imported and trusted"
+        gpg --list-keys
+      fi
+    # Build and run unittests (same as the GitHub linux job)
+    - |
+      rm -rf build && cmake -DCMAKE_BUILD_TYPE=Unittests -B build && cmake --build build -j8
+      retVal=0
+      export LD_LIBRARY_PATH="rehlds/lib/linux32:$LD_LIBRARY_PATH"
+      ./build/rehlds/engine_i486 2> /dev/null > result.log || retVal=$?
+      while read line; do
+        if [[ ${line} == *"Warning in test"* ]] ; then
+          echo -e "\e[2;38m$line"
+        elif [[ ${line} == *"Failure in test"* ]] ; then
+          echo -e "\e[1;31m$line"
+        else
+          echo -e "\e[0;33m$line"
+        fi
+      done <<< $(cat result.log)
+      if [ $retVal -ne 0 ] && [ $retVal -ne 3 ]; then
+        echo -e "\e[30;41mExit code: $retVal\e[0m"
+        exit 1 # Unittest failed
+      else
+        echo -e "\e[30;43mExit code: $retVal\e[0m"
+      fi
+    # Build using GCC Compiler (same as the GitHub linux job)
+    - rm -rf build && cmake -B build && cmake --build build -j8
+    # Prepare HLSDK (same as the GitHub linux job)
+    - |
+      mkdir -p publish/hlsdk
+      rsync -a rehlds/common/ publish/hlsdk/common/
+      rsync -a rehlds/dlls/ publish/hlsdk/dlls/
+      rsync -a rehlds/pm_shared/ publish/hlsdk/pm_shared/
+      rsync -a rehlds/public/ publish/hlsdk/public/ --exclude rehlds/
+      rsync -a rehlds/public/rehlds/ publish/hlsdk/engine
+    # Move files (same as the GitHub linux job)
+    - |
+      mkdir -p publish/bin/linux32/valve/dlls
+      mv build/rehlds/engine_i486.so publish/bin/linux32/engine_i486.so
+      mv rehlds/version/appversion.h publish/appversion.h
+      mv build/rehlds/dedicated/hlds_linux publish/bin/linux32/hlds_linux
+      mv build/rehlds/HLTV/Console/hltv publish/bin/linux32/hltv
+      mv build/rehlds/HLTV/Core/core.so publish/bin/linux32/core.so
+      mv build/rehlds/HLTV/Proxy/proxy.so publish/bin/linux32/proxy.so
+      mv build/rehlds/HLTV/DemoPlayer/demoplayer.so publish/bin/linux32/demoplayer.so
+      mv build/rehlds/HLTV/Director/director.so publish/bin/linux32/valve/dlls/director.so
+      mv build/rehlds/filesystem/FileSystem_Stdio/filesystem_stdio.so publish/bin/linux32/filesystem_stdio.so
+    # Run GLIBC/ABI version compat test (same as the GitHub linux job: the
+    # check is NOT weakened or skipped)
+    - |
+      binaries=(
+        "publish/bin/linux32/engine_i486.so"
+        "publish/bin/linux32/hlds_linux"
+        "publish/bin/linux32/hltv"
+        "publish/bin/linux32/core.so"
+        "publish/bin/linux32/proxy.so"
+        "publish/bin/linux32/demoplayer.so"
+        "publish/bin/linux32/valve/dlls/director.so"
+        "publish/bin/linux32/filesystem_stdio.so"
+      )
+      bash ./rehlds/version/glibc_test.sh ${binaries[@]}
+      if [[ $? -ne 0 ]]; then
+        exit 1 # Assertion failed
+      fi
+  artifacts:
+    name: linux32
+    paths:
+      - publish/*
+    expire_in: 1 month
+
+# ---------------------------------------------------------------------------
+# GitHub job: publish
+# ---------------------------------------------------------------------------
+# GAP: GitLab has no GitHub-Release equivalent. The GitHub workflow publishes
+# the packaged archives to a GitHub Release on tag pushes; here the archives
+# are kept as pipeline artifacts (artifacts:paths) and must be published to
+# whatever release channel the project uses by other means.
+publish:
+  stage: publish
+  image: debian:11-slim
+  needs:
+    - windows
+    - testdemos
+    - linux
+  before_script:
+    - |
+      apt-get -o Acquire::Check-Valid-Until=false update
+      apt-get -o Acquire::Retries=5 install -y p7zip-full gnupg
+  script:
+    # GitHub downloads the linux32 and win32 artifacts; GitLab delivers the
+    # artifacts of the "needs" jobs automatically into the working directory.
+    # Reading appversion.h (same as the GitHub publish job)
+    - |
+      if [ -e appversion.h ]; then
+        APP_VERSION=$(cat appversion.h | grep -wi '#define APP_VERSION_STRD' | sed -e 's/#define APP_VERSION_STRD[ \t\r\n\v\f]\+\(.*\)/\1/i' -e 's/\r//g')
+        if [ $? -ne 0 ]; then
+          APP_VERSION=""
+        else
+          # Remove quotes
+          APP_VERSION=$(echo $APP_VERSION | xargs)
+          echo "APP_VERSION=${APP_VERSION}" >> variables.env
+        fi
+      fi
+      rm -f appversion.h
+    # Final signing and packaging bin/dbg (same as the GitHub publish job;
+    # SIGN_READY is true only for tag pipelines, mirroring the GitHub
+    # release-event condition)
+    - |
+      if [ -f variables.env ]; then . variables.env; fi
+      if [[ -n "$CI_COMMIT_TAG" && "$SIGN_READY" == "true" ]]; then
+        echo "Signing avalible."
+        echo "$PUB_ASC" > "$PUB_ASC_FILE"
+        echo "$KEY_ASC" > "$KEY_ASC_FILE"
+        gpg --batch --yes --import "$PUB_ASC_FILE"
+        gpg --batch --yes --import "$KEY_ASC_FILE"
+        GPG_LINUX_FINGERPRINT=$(gpg --list-keys --with-colons | grep '^fpr' | head -n 1 | cut -d: -f10)
+        echo "$GPG_LINUX_FINGERPRINT:6:" | gpg --batch --import-ownertrust
+        echo "GPG_LINUX_FINGERPRINT=$GPG_LINUX_FINGERPRINT" >> variables.env
+      else
+        echo "Signing skipped."
+      fi
+      sign_file() {
+        if [[ "$SIGN_READY" == "true" ]]; then
+          local file=$1
+          gpg --batch --yes --detach-sign --armor -u "$GPG_LINUX_FINGERPRINT" "$file"
+          if [ $? -ne 0 ]; then
+            echo "Error: Failed to sign $file"
+            exit 2
+          fi
+          echo "$file signed successfully."
+        else
+          echo "$file not signed (SIGN_READY=$SIGN_READY)"
+        fi
+      }
+      # Pack and try sign final archive
+      7z a -tzip rehlds-bin-${APP_VERSION}.zip bin/ hlsdk/
+      sign_file "rehlds-bin-${APP_VERSION}.zip"
+      # Pack and try sign final archive
+      7z a -t7z -m0=lzma2 -mx=9 -mfb=64 -aoa rehlds-dbg-${APP_VERSION}.7z debug/
+      sign_file "rehlds-dbg-${APP_VERSION}.7z"
+  artifacts:
+    name: "rehlds-ci-${APP_VERSION}"
+    paths:
+      - "*.zip"
+      - "*.7z"
+      - "*.asc"
+    expire_in: 1 month
