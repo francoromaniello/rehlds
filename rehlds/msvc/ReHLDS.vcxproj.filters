@@ -65,6 +65,9 @@
     <ClCompile Include="..\engine\sv_main.cpp">
       <Filter>engine\server</Filter>
     </ClCompile>
+    <ClCompile Include="..\engine\sv_redirect.cpp">
+      <Filter>engine\server</Filter>
+    </ClCompile>
     <ClCompile Include="..\engine\zone.cpp">
       <Filter>engine\common</Filter>
     </ClCompile>
@@ -699,6 +702,9 @@
     </ClInclude>
     <ClInclude Include="..\engine\sv_move.h">
       <Filter>engine\common</Filter>
+    </ClInclude>
+    <ClInclude Include="..\engine\sv_redirect.h">
+      <Filter>engine\server</Filter>
     </ClInclude>
     <ClInclude Include="..\testsuite\testsuite.h">
       <Filter>testsuite</Filter>
