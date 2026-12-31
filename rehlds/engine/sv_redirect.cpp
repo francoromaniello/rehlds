@@ -504,7 +504,8 @@ static redirect_socket_t SV_Redirect_OpenSocket(void)
 		return REDIRECT_INVALID_SOCKET;
 	}
 #else
-	if (fcntl(s, F_SETFL, O_NONBLOCK) < 0)
+	int nonblocking = 1;
+	if (SOCKET_FIONBIO(s, nonblocking) != 0)
 	{
 		close(s);
 		return REDIRECT_INVALID_SOCKET;
