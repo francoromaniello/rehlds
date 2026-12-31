@@ -19,15 +19,10 @@
 #include "precompiled.h"
 #include "sv_redirect.h"
 
-#ifdef _WIN32
-#include <winsock2.h>
-#else
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <errno.h>
-#endif
+// Socket headers come from precompiled.h -> osconfig.h, exactly as in net_ws.cpp:
+// windows.h + winsock.h on Windows, the POSIX socket headers on Linux. Do not
+// include <winsock2.h> here: it conflicts with the winsock.h setup the engine
+// already has in every other translation unit (struct redefinitions, linkage clashes).
 
 // Engine network helpers (defined in net_ws.cpp); not declared in a shared header, so declared here.
 void NetadrToSockadr(const netadr_t *a, struct sockaddr *s);
