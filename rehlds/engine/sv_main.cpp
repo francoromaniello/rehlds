@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "sv_redirect.h"
 
 typedef struct full_packet_entities_s
 {
@@ -113,6 +114,11 @@ int giNextUserMsg = 64;
 
 cvar_t sv_lan = { "sv_lan", "0", 0, 0.0f, NULL };
 cvar_t sv_lan_rate = { "sv_lan_rate", "20000.0", 0, 0.0f, NULL };
+// HLDS-Proxy relay seamless-redirect support: when 1, a freshly connecting client may carry a "seqadopt"
+// connectionless packet that makes its netchan adopt the sequence/reliable state of the netchan it is
+// migrating from, so the relay can forward byte-for-byte with zero translation (one continuous sequence
+// space, like a real changelevel). Off by default; only meaningful for a server fronted by the relay.
+cvar_t sv_relay_seqadopt = { "sv_relay_seqadopt", "0", 0, 0.0f, NULL };
 cvar_t sv_aim = { "sv_aim", "1", FCVAR_SERVER | FCVAR_ARCHIVE , 0.0f, NULL };
 cvar_t sv_allow_autoaim = { "sv_allow_autoaim", "1", FCVAR_SERVER | FCVAR_ARCHIVE, 0.0f, NULL };
 
@@ -2352,6 +2358,11 @@ void EXT_FUNC SV_ConnectClient_internal(void)
 	Q_memcpy(&adr, &net_from, sizeof(adr));
 	nAuthProtocol = -1;
 	reconnect = FALSE;
+
+	// Snapshot the raw connect datagram now, while net_message still holds it, so the redirect forwarder can
+	// replay it later. Must happen before the reconnect path's disconnect/Steam calls, which can clobber
+	// net_message. Stored into the client's slot by SV_Redirect_CaptureConnect once the slot is known.
+	SV_Redirect_StashConnectPacket();
 	port = Q_atoi("27005");
 	if (Cmd_Argc() < 5)
 	{
@@ -2566,6 +2577,10 @@ void EXT_FUNC SV_ConnectClient_internal(void)
 	// Disarm the deadline armed by SV_InactivateClients (an in-place reconnect clears it in SV_New_f).
 	host_client->pGameClient->SetReconnectDeadline(0.0);
 #endif // REHLDS_FIXES
+
+	// Capture the raw connect datagram (still intact in net_message) so the redirect forwarder can replay
+	// it to a destination on the client's behalf. No-op unless sv_redirect_enable is 1.
+	SV_Redirect_CaptureConnect(host_client);
 
 	bIsSecure = Steam_GSBSecure();
 	Netchan_OutOfBandPrint(NS_SERVER, adr, "%c %i \"%s\" %i %i", S2C_CONNECTION, host_client->userid, NET_AdrToString(host_client->netchan.remote_address), bIsSecure, build_number()
@@ -3731,6 +3746,51 @@ void SV_Rcon(netadr_t *net_from_)
 	SV_EndRedirect();
 }
 
+// HLDS-Proxy relay seamless redirect: make a just-connected client's netchan adopt the sequence and
+// reliable-toggle state of the netchan it is migrating from, so the relay in front of this server can
+// forward byte-for-byte with zero translation (one continuous sequence space, exactly like a real
+// changelevel). The relay sends this connectionless packet from the same upstream socket it used to
+// connect the client, right after the connect and before the client's "new", so the values take effect
+// before any netchan traffic. Format: "seqadopt <incoming_seq> <outgoing_seq> <incoming_reliable_bit>
+// <reliable_bit>". Guarded by sv_relay_seqadopt and only applied to a connected, not-yet-spawned slot
+// whose address matches the sender.
+void SV_SeqAdopt(void)
+{
+	// Accepted when the integrated redirect feature is on (origin-forwarder path) or the legacy external
+	// relay flag is set. Both drive the same netchan adoption.
+	if ((sv_relay_seqadopt.value == 0.0f && sv_redirect_enable.value == 0.0f) || Cmd_Argc() < 5)
+		return;
+
+	int incomingSequence = Q_atoi(Cmd_Argv(1));
+	int outgoingSequence = Q_atoi(Cmd_Argv(2));
+	int incomingReliable = Q_atoi(Cmd_Argv(3)) ? 1 : 0;
+	int reliable = Q_atoi(Cmd_Argv(4)) ? 1 : 0;
+
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (!cl->connected || cl->spawned || cl->active)
+			continue;
+		if (!NET_CompareAdr(net_from, cl->netchan.remote_address))
+			continue;
+
+		netchan_t *chan = &cl->netchan;
+		chan->incoming_sequence = incomingSequence;
+		chan->incoming_acknowledged = incomingSequence;
+		chan->outgoing_sequence = outgoingSequence;
+		chan->incoming_reliable_sequence = incomingReliable;
+		chan->reliable_sequence = reliable;
+		chan->incoming_reliable_acknowledged = reliable;
+		// Remember that this slot is a forwarded-in player whose real origin is the sender, so a redirect
+		// requested here (operator or /server) is routed back to that origin instead of opening a second
+		// forward connection.
+		SV_Redirect_MarkAdopted(cl, &net_from);
+		Con_Printf("seqadopt: slot %d adopted from %s in=%d out=%d ir=%d rs=%d\n",
+			i, NET_AdrToString(net_from), incomingSequence, outgoingSequence, incomingReliable, reliable);
+		return;
+	}
+}
+
 void SV_ConnectionlessPacket(void)
 {
 	char *args;
@@ -3741,6 +3801,24 @@ void SV_ConnectionlessPacket(void)
 	args = MSG_ReadStringLine();
 	Cmd_TokenizeString(args);
 	c = Cmd_Argv(0);
+
+	// Checked before the single-byte query dispatch below: "seqadopt" begins with 's', which equals
+	// M2A_CHALLENGE, so the c[0] == M2A_CHALLENGE early-return would otherwise swallow it and SV_SeqAdopt
+	// would never run.
+	if (!Q_strcmp(c, "seqadopt"))
+	{
+		SV_SeqAdopt();
+		return;
+	}
+
+	// A player's real origin asking this server to release a slot it forwarded in and is now abandoning. Like
+	// "seqadopt", dispatched before the single-byte query block below so the leading 'r' is not mistaken for a
+	// connectionless query opcode.
+	if (!Q_strcmp(c, "redirect_release"))
+	{
+		SV_Redirect_HandleReleaseCommand(&net_from);
+		return;
+	}
 
 	if (!Q_strcmp(c, "ping") || (c[0] == A2A_PING && (c[1] == 0 || c[1] == '\n')))
 	{
@@ -3954,6 +4032,12 @@ void SV_ReadPackets(void)
 		if (!pass)
 			continue;
 
+		// An offloaded forwarded-away player no longer owns a client_t: route its datagram to the relay session
+		// before the connectionless/new-connection dispatch below. No-op unless sv_redirect_enable is 1 and the
+		// source matches a live relay session.
+		if (SV_Redirect_FilterSessionPacket(&net_from, net_message.data, net_message.cursize))
+			continue;
+
 		if (*(uint32 *)net_message.data == 0xFFFFFFFF)
 		{
 			// Connectionless packet
@@ -3985,6 +4069,13 @@ void SV_ReadPackets(void)
 			if (NET_CompareAdr(net_from, cl->netchan.remote_address) != TRUE)
 			{
 				continue;
+			}
+
+			// If this client is being redirected, forward its datagram to the destination instead of
+			// processing it locally. No-op unless sv_redirect_enable is 1 and the client is mid-redirect.
+			if (SV_Redirect_FilterClientPacket(cl))
+			{
+				break;
 			}
 
 			if (Netchan_Process(&cl->netchan))
@@ -5293,6 +5384,12 @@ void SV_SendClientMessages(void)
 		if ((!cl->active && !cl->connected && !cl->spawned) || cl->fakeclient)
 			continue;
 
+		// While this client is being redirected, all of its client-facing traffic comes from the destination
+		// through the forwarder; the origin must not transmit its own packets into that stream. No-op unless
+		// sv_redirect_enable is 1 and the client is mid-redirect.
+		if (SV_Redirect_IsForwarding(cl))
+			continue;
+
 		if (cl->skip_message)
 		{
 			cl->skip_message = FALSE;
@@ -6312,6 +6409,9 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #endif
 	g_psv.active = TRUE;
 	g_psv.state = ss_active;
+
+	// Reload the redirect destination whitelist once per map (no-op unless sv_redirect_enable is 1).
+	SV_Redirect_LoadWhitelist();
 	ContinueLoadingProgressBar("Server", 10, 0.0f);
 
 	if (!runPhysics)
@@ -6342,6 +6442,11 @@ void EXT_FUNC SV_ActivateServer_internal(int runPhysics)
 #endif // REHLDS_FIXES
 	for (i = 0, cl = g_psvs.clients; i < g_psvs.maxclients; cl++, i++)
 	{
+		// Do not send a forwarded player this origin's own signon/reconnect: it plays on the destination,
+		// and the origin is only its packet forwarder. Its netchan and forward state are preserved.
+		if (SV_Redirect_IsForwarding(cl))
+			continue;
+
 		if (!cl->fakeclient && (cl->active || cl->connected))
 		{
 			Netchan_Clear(&cl->netchan);
@@ -7868,6 +7973,11 @@ void SV_InactivateClients(void)
 		if (!cl->active && !cl->connected && !cl->spawned)
 			continue;
 
+		// A forwarded player is not a gameplay client of this (origin) server: it plays on the destination.
+		// Leave its slot and forward state untouched so the origin's changelevel is invisible to it.
+		if (SV_Redirect_IsForwarding(cl))
+			continue;
+
 		if (cl->fakeclient)
 			SV_DropClient(cl, FALSE, "Dropping fakeclient on level change");
 		else
@@ -8371,6 +8481,7 @@ void EXT_FUNC SV_Frame_Internal()
 	g_psv.oldtime = g_psv.time;
 	SV_CheckCmdTimes();
 	SV_ReadPackets();
+	SV_Redirect_RunFrame();
 	if (SV_IsSimulating())
 	{
 		SV_Physics();
@@ -8506,6 +8617,7 @@ void SV_Init(void)
 	Cmd_AddCommand("sendres", SV_SendRes_f);
 	Cmd_AddCommand("sendents", SV_SendEnts_f);
 	Cmd_AddCommand("fullupdate", SV_FullUpdate_f);
+	SV_Redirect_RegisterCommands();
 
 	Cvar_RegisterVariable(&sv_failuretime);
 	Cvar_RegisterVariable(&sv_voiceenable);
@@ -8523,6 +8635,8 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_minupdaterate);
 	Cvar_RegisterVariable(&sv_logrelay);
 	Cvar_RegisterVariable(&sv_lan);
+	Cvar_RegisterVariable(&sv_relay_seqadopt);
+	SV_Redirect_RegisterCvars();
 	Cvar_DirectSet(&sv_lan, PF_IsDedicatedServer() ? "0" : "1");
 	Cvar_RegisterVariable(&sv_lan_rate);
 	Cvar_RegisterVariable(&sv_proxies);

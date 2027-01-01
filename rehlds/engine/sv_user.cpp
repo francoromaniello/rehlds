@@ -27,6 +27,7 @@
 */
 
 #include "precompiled.h"
+#include "sv_redirect.h"
 
 sv_adjusted_positions_t truepositions[MAX_CLIENTS];
 qboolean g_balreadymoved;
@@ -1453,6 +1454,13 @@ void SV_ParseStringCommand(client_t *pSenderClient)
 #endif // REHLDS_FIXES
 
 	char *s = MSG_ReadString();
+
+	// Player self-service "/server" chat command. A client's "say" is not an engine command (it is dispatched
+	// to the game module below), so this is the engine-side boundary at which to intercept it, before the mod
+	// broadcasts it. No-op and falls through for ordinary chat unless the redirect feature is on and the
+	// message is a "/server" command.
+	if (SV_Redirect_SayCommand(pSenderClient, s))
+		return;
 
 	if (SV_ValidateClientCommand(s))
 	{

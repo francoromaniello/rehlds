@@ -71,6 +71,7 @@
     <ClCompile Include="..\engine\sv_move.cpp" />
     <ClCompile Include="..\engine\sv_phys.cpp" />
     <ClCompile Include="..\engine\sv_pmove.cpp" />
+    <ClCompile Include="..\engine\sv_redirect.cpp" />
     <ClCompile Include="..\engine\sv_remoteaccess.cpp" />
     <ClCompile Include="..\engine\sv_steam3.cpp" />
     <ClCompile Include="..\engine\sv_upld.cpp" />
@@ -360,6 +361,7 @@
     <ClInclude Include="..\engine\sv_move.h" />
     <ClInclude Include="..\engine\sv_phys.h" />
     <ClInclude Include="..\engine\sv_pmove.h" />
+    <ClInclude Include="..\engine\sv_redirect.h" />
     <ClInclude Include="..\engine\sv_remoteaccess.h" />
     <ClInclude Include="..\engine\sv_steam3.h" />
     <ClInclude Include="..\engine\sv_upld.h" />

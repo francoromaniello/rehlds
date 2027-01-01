@@ -1,0 +1,7 @@
+// Server A (port 27015) -- destinations offered to A's players
+// Format: <forward>  [display]  [name]. Same-host forwards go to 127.0.0.1 (which
+// lands reliably on this box); the public display IP is what players see in the
+// /server menu. Replace 203.0.113.10 with this machine's real public IP.
+127.0.0.1:27016    203.0.113.10:27016    Aztec
+127.0.0.1:27017    203.0.113.10:27017    Inferno
+127.0.0.1:27018    203.0.113.10:27018    Nuke

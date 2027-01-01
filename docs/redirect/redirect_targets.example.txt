@@ -1,0 +1,69 @@
+// ============================================================================
+//  redirect_targets.txt -- allowed destinations for sv_redirect
+// ============================================================================
+//
+//  Copy this file into your game directory (next to your maps/ and server.cfg,
+//  e.g.  cstrike/redirect_targets.txt  or  valve/redirect_targets.txt ) and
+//  edit the list below. The server reads it once when a map starts; after you
+//  change it, either change the map or run  sv_redirect_reload  on the console.
+//
+//  Only destinations that match a line here can be used with sv_redirect. A
+//  destination that is not listed is refused and the player is left alone.
+//
+//  One destination per line. Blank lines are ignored. Anything after  //  or
+//  #  on a line is a comment.
+//
+//  Each line is:   <forward address>[:port]   [display address]   [friendly name]
+//  - forward address: where the player is actually sent (validated + redirected
+//    to). This is the only field used for the security check below.
+//  - display address (OPTIONAL): an address shown to players in the "/server"
+//    menu and in the "Redirecting you to ..." notice INSTEAD of the forward
+//    address. It is purely cosmetic and is never validated or connected to.
+//    It must look like an address (start with a digit and contain a dot) so it
+//    can be told apart from a friendly name. If omitted, the forward address is
+//    shown. Use it when you forward to a same-host loopback address but want
+//    players to see your public IP:   127.0.0.1:27016  203.0.113.10:27016  Aztec
+//  - friendly name (OPTIONAL): everything after the addresses. It curates which
+//    lines may appear in the "/server" menu (see below).
+//
+//  FORMATS (all combinable):
+//    1.2.3.4            an exact IP, ANY port
+//    1.2.3.4:27015      an exact IP and an exact port
+//    1.2.3.*            any value in that position (a whole /24), ANY port
+//    1.2.*.*            a whole /16, ANY port
+//    192.168.1.*:27015  a whole /24, but only port 27015
+//    0.0.0.0            ANY IP, ANY port   (same as *.*.*.*)
+//    0.0.0.0:27015      ANY IP, but only port 27015
+//
+//  A  *  replaces one number between the dots and matches any value there.
+//  An entry with no  :port  matches that address on every port.
+//
+//  THE "/server" MENU: only lines with BOTH an exact IP AND an exact :port AND
+//  a friendly name appear as a choice in the player's "/server" menu. Lines
+//  with a wildcard or no port are security rules only (they decide what an
+//  operator's "sv_redirect" may target) and never show up as a menu choice.
+//
+//  SECURITY: keep this list as tight as you can. "0.0.0.0" lets an operator
+//  send your players to ANY server on the internet -- only use it if that is
+//  really what you want.
+// ============================================================================
+
+// ---- menu choices: exact IP + exact port + a friendly name ----
+// These show up in the player's "/server" menu AND are allowed targets.
+127.0.0.1:27016        Arena (Dust2)
+203.0.113.10:27015     Remote Deathmatch
+198.51.100.20:27015    Classic Pub
+
+// ---- same-host forward with a public display address ----
+// Forward to a loopback port on this machine (which lands reliably same-host),
+// but show the public IP to players. Validation uses the forward (127.0.0.1).
+127.0.0.1:27017        203.0.113.10:27017   Aztec (this box)
+
+// ---- security-only rules: wildcard / no port (NOT shown in the menu) ----
+// An operator's "sv_redirect" may target anything matching these, but players
+// cannot pick them from "/server".
+192.168.1.*            // your own LAN machines, any port
+198.51.100.*           // a /24 block of servers you run, any port
+
+// ---- UNCOMMENT to allow ANY destination (NOT recommended) ----
+// 0.0.0.0

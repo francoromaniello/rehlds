@@ -1,3 +1,92 @@
+## About this branch (Seamless player redirect)
+
+This thing is vibe-coded like absolute shit. The main goal is to answer one question I've had: can I "redirect" a Steam client from one server to another?
+
+Under the hood, Server A maintains the connection and forwards everything to Server B, while simulating a changelevel on the player, along with several other things happening behind the scenes to make the redirect work.
+
+In theory, it works. In my particular case, it added around 10ms of ping. However, it's nowhere near production-ready; this is just a proof of concept.
+
+It also gives me a chance to compare the coding capabilities of Claude (Opus, Fable) against local agents (Qwen 4.0) when working with C++ codebases.
+
+### Live proof-of-concept mesh
+
+Four interconnected servers running this fork. Connect to any of them and type
+`/server` in chat to hop between them seamlessly:
+
+| Server  | Address                |
+| ------- | ---------------------- |
+| Dust2   | `189.73.135.209:27015` |
+| Aztec   | `189.73.135.209:27016` |
+| Inferno | `189.73.135.209:27017` |
+| Nuke    | `189.73.135.209:27018` |
+
+Server &mdash; `rcon version` and `rcon stats`:
+
+```
+Protocol version 48
+Exe version 1.1.2.7/Stdio (cstrike)
+ReHLDS version: 3.15.0.943-dev
+Build date: 01:04:29 Dec 30 2026 (4645)
+Build from: https://github.com/francoromaniello/rehlds/commit/e1f21ae
+
+CPU   In    Out   Uptime  Users   FPS    Players
+ 1.33  2.26  1.78      33     4   92.83       1
+```
+
+Client &mdash; retail Steam CS 1.6, `version`:
+
+```
+Protocol version 48
+Exe version 1.1.2.7/Stdio (cstrike)
+Exe build: 19:06:31 Oct  7 2024 (10210)
+```
+
+#### ;Enjoy
+
+
+This fork/branch can move an already-connected CS 1.6 / Half-Life client from one server
+to another **seamlessly** (like a `changelevel`: no reconnect prompt, nothing
+installed on the client), driven by the server, with no external relay. It works
+under the default `cl_filterstuffcmd 1`, same-host or cross-host, when **both**
+servers run this fork. It is **off by default** (`sv_redirect_enable 0` = stock
+behaviour).
+
+Quick start (in `server.cfg`):
+
+```
+sv_redirect_enable 1
+sv_redirect_whitelist "redirect_targets.txt"   // allowed destinations / menu, in your gamedir
+sv_redirect_timeout 10
+sv_redirect_release 1                           // free the left-behind slot at once (default on)
+sv_redirect_offload_anchor 1                    // free the origin slot of a forwarded-away player too (default on)
+sv_redirect_max_sessions 32                     // max offloaded relay sessions held outside the player array
+sv_redirect_session_timeout 60                  // tear down a relay session after this long with no client traffic
+```
+
+- Players: type `/server` in chat to pick a destination from a menu.
+- Operators: `sv_redirect <#userid | name | all> <ip:port>` on the console;
+  `sv_redirect_reload` to re-read the list.
+- Multi-hop frees as it goes: the client always stays anchored to its origin,
+  which relays to the current destination; `sv_redirect_release 1` (default)
+  drops the slot on each server the player leaves within ~1 s instead of waiting
+  for that server's `sv_timeout`, so one player no longer pins a slot on every
+  server it passed through.
+- Anchor offload (`sv_redirect_offload_anchor 1`, default): the origin does not
+  keep a counted, playable slot just to relay a forwarded-away player. Once the
+  handover is confirmed it moves the forward into a lightweight relay session held
+  outside the player array and frees the `client_t` slot -- without touching the
+  forward socket or the client's live session -- so the player stops counting in
+  `maxplayers` / `status` / A2S on the origin and that slot can host a new real
+  player, while the origin keeps relaying both ways. Set it to `0` to keep the
+  old anchor-in-a-slot behaviour.
+
+Full documentation -- operator guide, cvars/commands, protocol mechanics,
+one-connection/multi-hop and map-change behaviour, technical findings, the
+stoppers we hit, the 4-server example deploy, and the tests -- is in
+**[docs/REDIRECT.md](docs/REDIRECT.md)**.
+
+
+
 # ReHLDS [![C/C++ CI](https://github.com/rehlds/ReHLDS/actions/workflows/build.yml/badge.svg)](https://github.com/rehlds/ReHLDS/actions/workflows/build.yml) [![GitHub release (by tag)](https://img.shields.io/github/downloads/rehlds/ReHLDS/latest/total)](https://github.com/rehlds/ReHLDS/releases/latest) ![GitHub all releases](https://img.shields.io/github/downloads/rehlds/ReHLDS/total) [![Percentage of issues still open](http://isitmaintained.com/badge/open/rehlds/ReHLDS.svg)](http://isitmaintained.com/project/rehlds/ReHLDS "Percentage of issues still open") [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://www.gnu.org/licenses/gpl-3.0)  [![CII Best Practices](https://bestpractices.dev/projects/10929/badge)](https://www.bestpractices.dev/en/projects/10929) <img align="right" src="https://user-images.githubusercontent.com/5860435/111066129-040e5e00-84f0-11eb-9e1f-7a7e8611da2b.png" alt="ReHLDS" />
 Reverse-engineered (and bugfixed) HLDS
 

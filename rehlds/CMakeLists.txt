@@ -117,6 +117,7 @@ set(PROJECT_PUBLIC_DIR
 
 set(ENGINE_SRCS
 	engine/sv_main.cpp
+	engine/sv_redirect.cpp
 	engine/sv_user.cpp
 	engine/sv_phys.cpp
 	engine/sv_move.cpp
@@ -195,6 +196,7 @@ set(UNITTESTS_SRCS
 	unittests/info_tests.cpp
 	unittests/mathlib_tests.cpp
 	unittests/messagemngr_tests.cpp
+	unittests/redirect_tests.cpp
 	unittests/rehlds_tests_shared.cpp
 	unittests/rehlds_tests_shared.h
 	unittests/security_tests.cpp
